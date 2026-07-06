@@ -1,0 +1,3662 @@
+CREATE OR REPLACE PACKAGE BODY ARQPROD.PKG_ACTUADATOSCATASTRO
+/**************************************************************************
+  Copyright (c) 2021 Arquitecsoft S.A.S.
+
+  Nombre       : pkg_actuadatoscatastro
+  Descripcion  : Paquete para realizar actualizacion de datos del catastro linea base.
+  Autor        : Carlos Andres Gutierrez Rojas
+  Fecha        : 07/12/2021
+  T2C          :
+
+  Historial de Modificaciones
+  ---------------------------------------------------------------------------
+  Fecha           Autor                                 T2C                 Descripcion
+  =====           =======                               =======             =====================================
+  07/12/2021      Carlos Andres Gutierrez Rojas                             Creacion de paquete con la estructura BASE.
+  13/10/2022      FabricaSoftware/NicolasViana          HU_ARQ_ID_38758     Ajustes a los procedimientos para que reciban el ID del producto
+                                                                            Tambien se creo un procedimiento para la actualización del responsable.    
+  ***************************************************************************/
+ IS
+
+  PROCEDURE PRC_ACTUADATOSCATASTRO(INULINEA     IN NUMBER,
+                                   IVALINEA     IN VARCHAR2,
+                                   INUIDARCHIVO IN REARCH.IDREARCH%TYPE)
+  /************************************************************************************************
+    Copyright (c) 2021 Arquitecsoft S.A.S.
+
+    Nombre       : pkg_actuadatoscatastro
+    Descripcion  : El procedimiento para realizar actualizacion de datos del catastro linea base.
+    Autor        : Carlos Andres Gutierrez Rojas
+    Fecha        : 07/12/2021
+    T2C          :
+
+    Parametros de Entrada
+
+    Parametros de Salida
+
+    Historial de Modificaciones
+    -----------------------------------------------------------------------------------------------
+    Fecha           Autor                                 T2C                 Descripcion
+    =====           =====                                 ======              ===========================================================
+    07/12/2021      Carlos Andres Gutierrez Rojas                             Creacion de paquete.
+    19/04/2022      Johancm                                                   Se valida la marcacion del tipo de predio cuando
+                                                                              es VIS y Conservacion Arquitectonica. Debe de existir
+                                                                              almenos una unidad ocupada y residencial.
+    13/10/2022      FabricaSoftware/NicolasViana          HU_ARQ_ID_38758     Ajustes a los procedimientos para que reciban el ID del producto 
+                                                                              y con base en ello se realice la actualización de los datos.
+                                                                                15/03/2023     FabricaSoftware/Esteban Acosta          GLPI-2590     Se adiciona el campo de IDENTIFICACION, IDDEPARTAMENTO, IDCIUDAD                                                                          
+    15/03/2023     FabricaSoftware/Esteban Acosta        GLPI-2590             Se adiciona el campo de IDENTIFICACION, IDDEPARTAMENTO, IDCIUDAD                                                                          
+
+    14/06/2023     FabricaSoftware/Roger Amariles        GLPI-5458            Se adiciona restricción para evitar cambio de predios a desocupado
+                                                                              solo se puede realizar mediante un tramite
+
+    22/01/2024      FabricaSoftware/Oscar Ospina          GLPI-12435          Al actualizar el tipo de documento y numero de documento se debe hacer en GEPERSONA 
+                                                                              ya que por medio de TRIGGER TRG_SINCROPERSONARESPO se realiza la actializacion en CARESPOSERVI,
+                                                                              y se agrego la validacion de que exista el producto en el sistema
+	14/06/2023     FabricaSoftware/Roger Amariles        GLPI-46507           Se mofifica la regla de bloqueo de cambios a desocupado para poder realizar la migracion de datos
+																			  de cali y se agrega cambio de TIPO PREDIO (URBANO - RURAL)                                                     
+
+    ***********************************************************************************************/
+   IS
+    --<<
+    -- VARIABLES NECESARIAS PARA LA BASE
+    -->>
+    VANOMBARCH        REARCH.NOMBRE%TYPE; --nombre del archivo
+    SBSEPARADOR       VARCHAR2(2); --separador del archivo.
+    NUIDEX            NUMBER := 1; --indice para llenar tabla pl con los datos del archivo.
+    NUIDCONTRATO      CACONTRATO.IDCONTRATO%TYPE;
+    NUIDCONTRATO1     CACONTRATO.IDCONTRATO%TYPE := 0;
+    NUIDPRODUCTO      CAPRODUCTOS.IDPRODUCTO%TYPE := 0;
+    NUIDMULTIUSUARIO  CAMULTIUSUARIOS.IDMULTIUSUARIO%TYPE := 0;
+    NUIDUSO           CAUSO.IDUSO%TYPE := 0;
+    NUIDCONTRATO_HOMO CACONTRATO.CONTRATO_HOMO%TYPE; --variable de control para la validacion del contrato.
+    FLAGCOMMIT        BOOLEAN := TRUE; --variable para validar el commit del proceso
+    FLAGMENSAJE       BOOLEAN := FALSE; --variable para validar el log que se imprimira dependiendo del proceso
+    NUCODERROR        APERROR.IDAPERROR%TYPE;
+    OVAMENSAJE        VARCHAR2(2000);
+    OVAMENSAJE2       VARCHAR2(2000);
+    OVAMENSAJE3       VARCHAR2(2000);
+    ONUERROR          NUMBER;
+    ONUERROR1         NUMBER; --variable para optener el codigo del error
+    NOMBREUSER        APUSUARIO.NOMBRE%TYPE;
+    nuCantAux         NUMBER := 0; -- Variable auxiliar
+    nuvalidadescuento NUMBER := 0;
+    nuvalidacantidad  NUMBER := 0;
+    vgFacargaprove    facargaprove%ROWTYPE;
+    vaTextoAux        VARCHAR2(4000) := ''; -- variable de texto auxiliar, almacenara texto de maneja ocacional. Siempre se estara limpiando
+    nuAux             NUMBER := 0; -- Variable numerica auxiliar, se debe de inicializar en cero y deber de ser seteada en cero cuando se termine el proceso
+    NUIDPERSONA       CARESPOSERVI.IDRESPONSABLE%TYPE := 0; --Id del la persona responsable del contrato
+    MENSAJEERROR      VARCHAR2(4000)  :=  ''; --Variable para almacenar los mensajes de las excepciones
+    nuValiDeptCui     NUMBER := 0; -- Variable para validar departamento y cuidad
+    nuValiTipoDoc     NUMBER := 0; -- Variable para validar tipo documento
+    nuValiTipoZona    NUMBER := 0; -- Variable para validar tipo documento
+    -- Creacion de la tabla PL donde se almacena la informacion.
+    TYPE TABLAPL IS TABLE OF TYRCFILE INDEX BY BINARY_INTEGER;
+    TBCATASTRO TABLAPL;
+
+    --<<
+    --Cursor para validar el usuario logueado.
+    -->>
+
+    CURSOR CUVALIDAUSER IS
+      SELECT P.NOMBRE
+        FROM APUSUARIO P
+       WHERE P.IDUSUARIO = FNU_GETIDUSULOG();
+
+    /**
+        07/10/2022 FabricaSoftware/NicolasViana
+          Se realiza la modificación del cursor para que se consulte por IDCONTRATO y IDPRODUCTO
+    **/
+
+    /*CURSOR CUVALIDACONPRO(NUIDCONTRATO CACONTRATO.IDCONTRATO%TYPE) IS
+      SELECT C.IDCONTRATO, P.IDPRODUCTO, P.IDMULTIUSUARIO
+        FROM CACONTRATO C, CAPRODUCTOS P, FAPRODCOJUN FPC
+       WHERE P.IDCONTRATO = C.IDCONTRATO
+         AND FPC.IDPRODUCTO = P.IDPRODUCTO
+         AND p.idservicio = 7
+         AND C.IDCONTRATO = NUIDCONTRATO;
+    */
+
+    CURSOR CUVALIDACONPRO(
+      NUIDCONTRATO    CACONTRATO.IDCONTRATO%TYPE,
+      NUIDIDPRODUCTO  CAPRODUCTOS.IDPRODUCTO%TYPE
+    ) IS
+      SELECT  C.IDCONTRATO, P.IDPRODUCTO, P.IDMULTIUSUARIO
+      FROM    CACONTRATO C, CAPRODUCTOS P, FAPRODCOJUN FPC
+      WHERE   P.IDCONTRATO    = C.IDCONTRATO
+      AND     FPC.IDPRODUCTO  = P.IDPRODUCTO
+      AND     P.IDPRODUCTO    = NUIDIDPRODUCTO
+      AND     P.IDCONTRATO    = NUIDCONTRATO;
+
+    --<<
+    --
+    -->>
+
+    CURSOR CUVALIDACAUNIDAD(NUIDCONTRATO CACONTRATO.IDCONTRATO%TYPE) IS
+      SELECT IDUSO
+        FROM CAUNIDADHABITA
+       WHERE IDDIRECCION =
+             (SELECT CD.IDDIRECCION
+                FROM CADIRECCION CD
+               WHERE CD.IDPREDIO =
+                     (SELECT CC.IDPREDIO
+                        FROM CACONTRATO CC
+                       WHERE IDCONTRATO = NUIDCONTRATO));
+    --<<
+    -- Cursor para optener el numero de unidades ocupadas
+    -->>
+    CURSOR cuCantUniOcupadas(inuidcontrato cacontrato.idcontrato%TYPE) IS
+      SELECT SUM(CUH.CANTUNIDAHABITA) - SUM(CUH.CANTUNIDADESOCU) CANTUNIOCUPADA
+        FROM CACONTRATO C, CADIRECCION CD, CAUNIDADHABITA CUH
+       WHERE C.IDPREDIO = CD.IDPREDIO
+         AND CD.IDDIRECCION = CUH.IDDIRECCION
+         AND CD.IDENTDIREC = CUH.IDENTDIREC
+         AND C.IDCONTRATO = INUIDCONTRATO;
+
+    --<<
+    -- cursor para obtener la cantidad total de unidades residenciales ocupadas
+    -->>
+    CURSOR cuCantUniResidenciales(inuIdContrato cacontrato.idcontrato%TYPE) IS
+      SELECT SUM(NVL(ch.cantunidahabita, 0) - NVL(ch.cantunidadesocu, 0))
+        FROM cacontrato c, cadireccion cd, caunidadhabita ch
+       WHERE c.idpredio = cd.idpredio
+         AND cd.iddireccion = ch.iddireccion
+         AND cd.identdirec = ch.identdirec
+         AND ch.iduso = 1 -- Uso residencial
+         AND c.idcontrato = inuIdContrato;
+
+
+    --<<
+    -- Cursor para obtener el id de responsable del contrato
+    -->>
+    CURSOR CUIDPERSONACONTRATO(NUIDCONTRATO CACONTRATO.IDCONTRATO%TYPE) IS
+      SELECT 		  CARES.IDPERSONA
+      FROM		    CACONTRATO CACON
+      JOIN	      CARESPOSERVI CARES ON (CARES.IDRESPONSABLE = CACON.IDRESPONSABLE)
+      WHERE		    CACON.IDCONTRATO = NUIDCONTRATO;
+
+  BEGIN
+
+    OPEN CUVALIDAUSER;
+    FETCH CUVALIDAUSER
+      INTO NOMBREUSER;
+    CLOSE CUVALIDAUSER;
+
+    TBCATASTRO.DELETE;
+
+    --<<
+    --Se Obtiene el nombre del Archivo
+    -->>
+    vanombarch := pkg_mdrearch.fvagetnombre(INUIDREARCH => inuidarchivo);
+
+    -- Se inicializa el id del archivo
+    pkg_estructura_mensajes_log.inuidarchivo := inuidarchivo;
+
+    --<<
+    -- Se define el separador de las columnas del archivo
+    -->>
+
+    SBSEPARADOR := ';';
+
+    --<<
+    -- Recorre por linea el contenido del archivo
+    -->>
+
+    IF PKG_CARGAARCHIVO.VTYLINE.FIRST IS NOT NULL THEN
+
+      FOR NUIDX IN PKG_CARGAARCHIVO.VTYLINE.FIRST .. PKG_CARGAARCHIVO.VTYLINE.LAST LOOP
+        --<<
+        -- validacion lineas archivo
+        -->>
+
+        IF (NUIDX = 1) THEN
+
+          --<<
+          -- Continua con el proceso debido a que la primera fila es el encabezado
+          -->>
+
+          CONTINUE;
+
+        ELSE
+
+          BEGIN
+            /** 
+                19-04-2022 JohanCM 
+                  Se asigna a la variable de texto auxiliar el nombre de la varible antes de asignarlo
+                  en caso de que se genere un error, mostraremos en que punto se genero el error.
+
+                06-10-2022 FabricaSoftware/NicolasViana
+                  Se realiza el cambio de las columnas, para los textos auxiliares en el mensaje de errores
+                  Se agregan las nuevas columnas del responsable para la actualización del aforo
+                  Asi mismo se agrega el codigo del producto
+            **/
+            vaTextoAux := '';
+
+            vaTextoAux                                      :=  '|Columna:POLIZAARQBS|ColumnaNo:1|';
+            TBCATASTRO(NUIDEX).IDCONTRATOARQBS              :=  PROBTDATOCSV(1, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:PRODUCTO|ColumnaNo:2|';
+            TBCATASTRO(NUIDEX).IDPRODUCTO                   :=  PROBTDATOCSV(2, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            -- Datos del Responsable
+            vaTextoAux                                      :=  '|Columna:PRIMER NOMBRE|ColumnaNo:3|';
+            TBCATASTRO(NUIDEX).PRIMERNOMBRE                 :=  PROBTDATOCSV(3, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:SEGUNDO NOMBRE|ColumnaNo:4|';
+            TBCATASTRO(NUIDEX).SEGUNDONOMBRE                :=  PROBTDATOCSV(4, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:PRIMER APELLIDO|ColumnaNo:5|';
+            TBCATASTRO(NUIDEX).PRIMERAPELLIDO               :=  PROBTDATOCSV(5, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:SEGUNDO APELLIDO|ColumnaNo:6|';
+            TBCATASTRO(NUIDEX).SEGUNDOAPELLIDO              :=  PROBTDATOCSV(6, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);            
+
+            vaTextoAux                                      :=  '|Columna:DIRECCION DEL PREDIO|ColumnaNo:7|';
+            TBCATASTRO(NUIDEX).DIRECCION                    :=  PROBTDATOCSV(7, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:DIRECCION DE CORRESPONDENCIA|ColumnaNo:8|';
+            TBCATASTRO(NUIDEX).DIRECCIONCORRESPONDENCIA     :=  PROBTDATOCSV(8, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:CODIGO BARRIO|ColumnaNo:9|';
+            TBCATASTRO(NUIDEX).CODBARRIO                    :=  PROBTDATOCSV(9, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:E-MAIL|ColumnaNo:10|';
+            TBCATASTRO(NUIDEX).EMAIL                        :=  PROBTDATOCSV(10, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:CELULAR|ColumnaNo:11|';
+            TBCATASTRO(NUIDEX).CELULAR                      :=  PROBTDATOCSV(11, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:ESTADO TECNICO|ColumnaNo:12|';
+            TBCATASTRO(NUIDEX).ESTADOTECNICO                :=  PROBTDATOCSV(12, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:USO PRINCIPAL|ColumnaNo:13|';
+            TBCATASTRO(NUIDEX).USOPPAL                      :=  PROBTDATOCSV(13, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:ESTRATO PRINCIPAL|ColumnaNo:14|';
+            TBCATASTRO(NUIDEX).ESTRATOPPAL                  :=  PROBTDATOCSV(14, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:CANTUNIDADHABITA PRINCIPAL|ColumnaNo:15|';
+            TBCATASTRO(NUIDEX).CAUNIDAHABITAPPAL            :=  PROBTDATOCSV(15, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:CANTUNIDADHABITA PRINCIPAL DESOCUPADA|ColumnaNo:16|';
+            TBCATASTRO(NUIDEX).CAUNIDADESOCUPPAL            :=  PROBTDATOCSV(16, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:USO SECUNDARIO|ColumnaNo:17|';
+            TBCATASTRO(NUIDEX).USOSECUND                    :=  PROBTDATOCSV(17, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:ESTRATO SECUNDARIO|ColumnaNo:18|';
+            TBCATASTRO(NUIDEX).ESTRATOSECUND                :=  PROBTDATOCSV(18, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:CANTUNIDADHABITA SECUNDARIO|ColumnaNo:19|';
+            TBCATASTRO(NUIDEX).CAUNIDAHABITASECUND          :=  PROBTDATOCSV(19, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:CANTUNIDADHABITA SECUNDARIO DESOCUPADA|ColumnaNo:20|';
+            TBCATASTRO(NUIDEX).CAUNIDADESOCUSECUND          :=  PROBTDATOCSV(20, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:FECHA DE ULTIMO AFORO|ColumnaNo:21|';
+            TBCATASTRO(NUIDEX).FECHAULTCAMB                 :=  PROBTDATOCSV(21, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:AFORO GRAN PRODUCTOR|ColumnaNo:22|';
+            TBCATASTRO(NUIDEX).AFOROGRANP                   :=  PROBTDATOCSV(22, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:DENSIDAD GRAN PRODUCTOR|ColumnaNo:23|';
+            TBCATASTRO(NUIDEX).DENSIDADGRANP                :=  PROBTDATOCSV(23, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:TIPO AFORO|ColumnaNo:24|';
+            TBCATASTRO(NUIDEX).TIPOAFORO                    :=  PROBTDATOCSV(24, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);            
+
+            vaTextoAux                                      :=  '|Columna:CICLO|ColumnaNo:25|';
+            TBCATASTRO(NUIDEX).CICLO                        :=  PROBTDATOCSV(25, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:MARCACION NO RECOLECCION|ColumnaNo:26|';
+            TBCATASTRO(NUIDEX).DESCUENTOXNORECO             :=  PROBTDATOCSV(26, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:MARCACION MADRE COMUNITARIA|ColumnaNo:27|';
+            TBCATASTRO(NUIDEX).MADRECOMUNITARIA             :=  PROBTDATOCSV(27, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:MARCACION CONSERVACION ARQUITECTONICA|ColumnaNo:28|';
+            TBCATASTRO(NUIDEX).CONSERVACIONARQU             :=  PROBTDATOCSV(28, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:MARCACION VIVIENDA INTERES PRIORITARIO|ColumnaNo:29|';
+            TBCATASTRO(NUIDEX).VIVIENDADEINTERE             :=  PROBTDATOCSV(29, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:MARCACION SIN ANIMO DE LUCRO|ColumnaNo:30|';
+            TBCATASTRO(NUIDEX).SINANIMOLUCRO                :=  PROBTDATOCSV(30, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:AFORO TONELADAS APROVECHAMIENTO|ColumnaNo:31|Dato numerico|Dato ingresado:' || 
+                                                                PROBTDATOCSV(31, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA) || '|';
+            TBCATASTRO(NUIDEX).TONAPROVE                    :=  PROBTDATOCSV(31, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+            vaTextoAux                                      :=  '|Columna:MARCACION DINC|ColumnaNo:32|Solo un caracter|Dato ingresado:' ||
+                                                                PROBTDATOCSV(32, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA) || '|';
+            TBCATASTRO(NUIDEX).DINC                         :=  REPLACE(
+                                                                  REPLACE(
+                                                                    ( PROBTDATOCSV(32, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA) ),
+                                                                    CHR(10),
+                                                                    ''
+                                                                  ),
+                                                                  CHR(13),
+                                                                  ''
+                                                                );    
+
+            vaTextoAux                                      :=  '|Columna:TIPO_IDENTIFICACION |ColumnaNo:33 | Dato texto | Dato ingresado: '|| PROBTDATOCSV(33, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+            TBCATASTRO(NUIDEX).IDTIPODOCUMENTO              :=  PROBTDATOCSV(33, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);                                                       
+            vaTextoAux                                      :=  '|Columna:IDENTIFICACION |ColumnaNo:34 | Dato numerico | Dato ingresado: '|| PROBTDATOCSV(34, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+            TBCATASTRO(NUIDEX).IDENTIFICACION               :=  PROBTDATOCSV(34, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+            vaTextoAux                                      :=  '|Columna:CODIGO_DEPARTAMENTO |ColumnaNo:35 |  Dato numerico | Dato ingresado: ' ||  PROBTDATOCSV(35, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+            TBCATASTRO(NUIDEX).IDDEPARTAMENTO               :=  PROBTDATOCSV(35, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+            vaTextoAux                                      :=  '|Columna:CODIGO_CIUDAD |ColumnaNo:36 | Dato numerico | Dato ingresado:' || PROBTDATOCSV(36, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+            TBCATASTRO(NUIDEX).IDCIUDAD                     :=  PROBTDATOCSV(36, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+            vaTextoAux                                      :=  '|Columna:NUMERO_PREDIAL  |ColumnaNo:37 | Dato numerico | Dato ingresado:' || PROBTDATOCSV(37, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+            TBCATASTRO(NUIDEX).NUMPREDIAL                   :=  PROBTDATOCSV(37, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+            vaTextoAux                                      :=  '|Columna:COORDENADA_X |ColumnaNo:36 | Dato numerico | Dato ingresado:' || PROBTDATOCSV(38, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+            TBCATASTRO(NUIDEX).COORX                        :=  PROBTDATOCSV(38, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+            vaTextoAux                                      :=  '|Columna:COORDENADA_Y |ColumnaNo:36 | Dato numerico | Dato ingresado:' || PROBTDATOCSV(39, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+            TBCATASTRO(NUIDEX).COORY                        :=  PROBTDATOCSV(39, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+		      	vaTextoAux                                      :=  '|Columna:TIPO ZONA |ColumnaNo:36 | Dato numerico | Dato ingresado:' || PROBTDATOCSV(39, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+            TBCATASTRO(NUIDEX).IDTIPOZONA                   :=  PROBTDATOCSV(40, SBSEPARADOR, PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+          EXCEPTION
+            WHEN OTHERS THEN
+              -- Se deja traza del error
+              FLAGCOMMIT := FALSE;
+
+              PKG_SGERRORLOG.PRC_SGREGERROR(VAMODULO           => 'FA',
+                                            VAMETODO           => 'pkg_actuadatoscatastro.prc_actuadatoscatastro',
+                                            VAOBSERVACION      => 'ERROR NO CONTROLADO.' ||
+                                                                  ' Registro ' ||
+                                                                  NUIDX,
+                                            NUCODIGOMENSAJE    => 1,
+                                            VAERROR            => SQLERRM,
+                                            VABACKTRACE        => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
+                                            ONUCODESEGUIMIENTO => NUCODERROR);
+
+              --<<
+              -- Se instancia el mensaje de error por defecto en las excepciones
+              -- Si el error es de un tema especifico, se castea el mensaje
+              -->>
+              CASE 
+                WHEN SQLCODE = '-1858' THEN 
+                  MENSAJEERROR := ' El dato de la columna no tiene un formato de fecha valido';
+                ELSE 
+                  MENSAJEERROR := ' ERROR [' || NUCODERROR || '] - [ORA' || SQLCODE || ']';
+              END CASE;
+
+
+              PKG_CARGAARCHIVO.PRC_LOG(INUIDARCHIVO => INUIDARCHIVO,
+                                       INULINEA     => NUIDX,
+                                       IVALINEA     => PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA,
+                                       IVAMENSAJE   => 'Error capturando los datos del archivo' ||
+                                                       vaTextoAux || MENSAJEERROR,
+                                       IVATRAZA     => SQLERRM || '-' ||
+                                                       DBMS_UTILITY.FORMAT_ERROR_BACKTRACE);
+
+          END;
+
+        END IF;
+
+        NUIDEX := NUIDEX + 1;
+
+      END LOOP;
+
+    END IF;
+
+    --<<
+    -- Valida que se cargaran los datos en la tabla PL
+    -->>
+    IF (TBCATASTRO.COUNT > 0) THEN
+
+      FOR I IN TBCATASTRO.FIRST .. TBCATASTRO.LAST LOOP
+
+        nuvalidadescuento := 0;
+        nuvalidacantidad  := 0;
+
+        PKG_ESTRUCTURA_MENSAJES_LOG.INULINEA      := (I + 1);
+        PKG_ESTRUCTURA_MENSAJES_LOG.IVALINEA      := PKG_CARGAARCHIVO.VTYLINE(I + 1).VALINEA;
+        PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := TBCATASTRO(I).IDCONTRATOARQBS;
+
+        --<<
+        -- Se obtiene el codigo del contrato arq
+        -->>
+        IF TBCATASTRO(I).IDCONTRATOARQBS IS NOT NULL THEN
+
+          NUIDCONTRATO := PKG_ACTUADATOSCATASTRO.
+                          FNU_GETIDCONTRATO(INUIDCONTRATO => TBCATASTRO(I).IDCONTRATOARQBS);
+
+        END IF;
+
+        --<<
+        --Se valida que el contrato exista
+        -->>
+        IF (NUIDCONTRATO = -1) THEN
+
+          FLAGCOMMIT                                := FALSE;
+          PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+
+          PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                             IVAMENSAJENVL1     => 'Poliza homologada no existe',
+                                                             IVADETALLE         => NULL);
+
+        ELSE
+
+          -- OscarO	23/01/2024
+          IF (NOT PKG_MDCAPRODUCTOS.fboExiste(TBCATASTRO(I).IDPRODUCTO) AND TBCATASTRO(I).IDPRODUCTO IS NOT NULL) THEN
+
+            PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1     =>  PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                                IVAMENSAJENVL1        =>  'Validando el producto',
+                                                                IVADETALLE            =>  'El producto no existe|Producto archivo:' ||
+                                                                                          TBCATASTRO(I).IDPRODUCTO
+                                                              );
+
+            FLAGCOMMIT  :=  FALSE;
+
+          END IF;
+
+          --<<
+          -- 10/10/2022 FabricaSoftware/Roger Amariles 
+          -- Se añade bloqueante de negocio para evitar cambio a unidades desocupadas
+          -->> 
+
+             
+          IF ((TBCATASTRO(I).CAUNIDADESOCUPPAL IS NOT NULL AND TBCATASTRO(I).CAUNIDADESOCUPPAL > 0) OR (TBCATASTRO(I).CAUNIDADESOCUSECUND IS NOT NULL AND TBCATASTRO(I).CAUNIDADESOCUSECUND > 0)) 
+          THEN  
+          	 IF (',' || pkg_mdgeparametro.fVAGetPARAVAVA('PERMITE_DESOCUPADO') || ',' NOT LIKE '%,' || (USER) || ',%') THEN
+			     
+			      FLAGCOMMIT := FALSE;
+	              PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+	              PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+	                                                                 IVAMENSAJENVL1     => 'Validando unidades desocupadas',
+	                                                                 IVADETALLE         => 'Actualización de unidades desocupadas solo se puede hacer por un trámite');
+			      
+			  END IF;	
+
+          END IF;
+
+          IF  TBCATASTRO(I).USOPPAL IS NOT NULL 
+              AND TBCATASTRO(I).ESTRATOPPAL IS NOT NULL 
+              AND TBCATASTRO(I).CAUNIDAHABITAPPAL IS NOT NULL 
+              AND TBCATASTRO(I).CAUNIDADESOCUPPAL IS NOT NULL 
+              AND TBCATASTRO(I).USOSECUND IS NULL 
+              AND TBCATASTRO(I).ESTRATOSECUND IS NULL 
+              AND TBCATASTRO(I).CAUNIDAHABITASECUND IS NULL 
+              AND TBCATASTRO(I).CAUNIDADESOCUSECUND IS NULL 
+          THEN
+
+            IF TBCATASTRO(I).CAUNIDADESOCUPPAL > TBCATASTRO(I).CAUNIDAHABITAPPAL THEN
+
+              FLAGCOMMIT                                := FALSE;
+              PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+              PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                                 IVAMENSAJENVL1     => 'Validando unidades principales',
+                                                                 IVADETALLE         => 'Unidad desocupada no puede ser mayor que unidad habitacional');
+
+            END IF;
+
+          ELSE
+
+            IF  TBCATASTRO(I).USOSECUND IS NOT NULL 
+                AND TBCATASTRO(I).ESTRATOSECUND IS NOT NULL 
+                AND TBCATASTRO(I).CAUNIDAHABITASECUND IS NOT NULL 
+                AND TBCATASTRO(I).CAUNIDADESOCUSECUND IS NOT NULL 
+                AND TBCATASTRO(I).USOPPAL IS NOT NULL 
+                AND TBCATASTRO(I).ESTRATOPPAL IS NOT NULL 
+                AND TBCATASTRO(I).CAUNIDAHABITAPPAL IS NOT NULL 
+                AND TBCATASTRO(I).CAUNIDADESOCUPPAL IS NOT NULL 
+                AND TBCATASTRO(I).CICLO IS NULL 
+            THEN
+
+              IF TBCATASTRO(I).CAUNIDADESOCUPPAL > TBCATASTRO(I).CAUNIDAHABITAPPAL OR TBCATASTRO(I).CAUNIDADESOCUSECUND > TBCATASTRO(I).CAUNIDAHABITASECUND THEN
+
+                FLAGCOMMIT                                := FALSE;
+                PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+                PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                                   IVAMENSAJENVL1     => 'Validando unidades primarias y secundarias',
+                                                                   IVADETALLE         => 'Unidad desocupada no puede ser mayor que unidad habitacional');
+              END IF;
+
+              IF TBCATASTRO(I).USOSECUND >= 2 THEN
+
+                FLAGCOMMIT                                := FALSE;
+                PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+                PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                                   IVAMENSAJENVL1     => 'Validando unidades primarias y secundarias',
+                                                                   IVADETALLE         => 'Uso secundario no puede ser 2-peque?o productor o 3-Gran productor');
+
+              END IF;
+
+              IF TBCATASTRO(I).USOPPAL = TBCATASTRO(I).USOSECUND THEN
+
+                FLAGCOMMIT                                := FALSE;
+                PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+                PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                                   IVAMENSAJENVL1     => 'Validando uso primario y secundario',
+                                                                   IVADETALLE         => 'El uso primario y secundario no pueden ser iguales|Uso primario:' || TBCATASTRO(I).USOPPAL ||
+                                                                                         '|Uso secundario:' || TBCATASTRO(I).USOSECUND);
+              END IF;
+
+            ELSE
+
+              IF  TBCATASTRO(I).CICLO IS NOT NULL 
+                  OR TBCATASTRO(I).ESTADOTECNICO IS NOT NULL 
+                  OR TBCATASTRO(I).DESCUENTOXNORECO IS NOT NULL 
+                  OR TBCATASTRO(I).MADRECOMUNITARIA IS NOT NULL 
+                  OR TBCATASTRO(I).CONSERVACIONARQU IS NOT NULL 
+                  OR TBCATASTRO(I).VIVIENDADEINTERE IS NOT NULL 
+                  OR TBCATASTRO(I).SINANIMOLUCRO IS NOT NULL 
+              THEN
+
+                --<<
+                -- 10/10/2022 FabricaSoftware/NicolasViana 
+                -- Se verifica si existe un producto en el archivo plano
+                -->>
+                IF TBCATASTRO(I).IDPRODUCTO IS NOT NULL THEN
+
+                  IF TBCATASTRO(I).CICLO IS NOT NULL THEN
+                    PRC_ACTUALIZACICLO(INUIDCONTRATO  =>  NUIDCONTRATO,
+                                      INUIDPRODUCTO   =>  TBCATASTRO(I).IDPRODUCTO,
+                                      INUIDCICLO      =>  TBCATASTRO(I).CICLO,
+                                      OVAMENSAJE      =>  OVAMENSAJE,
+                                      ONUERROR        =>  ONUERROR
+                                    );
+
+                    IF ONUERROR <> 0 THEN
+
+                      --IF FLAGCOMMIT = TRUE THEN
+
+                      PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+                      PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUINFORMATIVO,
+                                                                        IVAMENSAJENVL1     => 'Validando ciclo',
+                                                                        IVADETALLE         => OVAMENSAJE ||
+                                                                                              '|usuario:' ||
+                                                                                              NOMBREUSER);
+                      -- END IF;
+
+                    END IF;
+                  END IF;
+
+                  IF TBCATASTRO(I).ESTADOTECNICO IS NOT NULL THEN
+                    PRC_ACTUALIZAESTATECNI(INUIDCONTRATO  =>  NUIDCONTRATO,
+                                          INUIDPRODUCTO   =>  TBCATASTRO(I).IDPRODUCTO,
+                                          INUESTATECNI    =>  TBCATASTRO(I).ESTADOTECNICO,
+                                          OVAMENSAJE      =>  OVAMENSAJE,
+                                          ONUERROR        =>  ONUERROR1
+                                        );
+
+                    IF ONUERROR1 <> 0 THEN
+
+                      -- IF FLAGCOMMIT = TRUE THEN
+                      PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+                      PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUINFORMATIVO,
+                                                                        IVAMENSAJENVL1     => 'Validando estado tecnico',
+                                                                        IVADETALLE         => OVAMENSAJE ||
+                                                                                              '|usuario:' ||
+                                                                                              NOMBREUSER);
+                      --  END IF;
+                    END IF;
+                  END IF;
+
+                END IF;
+
+                --<<
+                -- JohanCm 04/03/2022
+                -- Validacion de marcacion descuento por no recoleccion puerta a puerta
+                -->>
+
+                IF TBCATASTRO(I).DESCUENTOXNORECO IS NOT NULL THEN
+                  -- Pasamos a mayuscula el parametro ingresado
+                  TBCATASTRO(I).DESCUENTOXNORECO := UPPER(TBCATASTRO(I).DESCUENTOXNORECO);
+
+                  OPEN CUVALIDACONPRO(TBCATASTRO(I).IDCONTRATOARQBS, TBCATASTRO(I).IDPRODUCTO);
+                  FETCH CUVALIDACONPRO
+                    INTO NUIDCONTRATO1, NUIDPRODUCTO, NUIDMULTIUSUARIO;
+                  CLOSE CUVALIDACONPRO;
+
+                  OPEN CUVALIDACAUNIDAD(NUIDCONTRATO1);
+                  FETCH CUVALIDACAUNIDAD
+                    INTO NUIDUSO;
+                  CLOSE CUVALIDACAUNIDAD;
+
+                  IF TBCATASTRO(I).DESCUENTOXNORECO = 'N' OR TBCATASTRO(I).DESCUENTOXNORECO = 'S' THEN
+
+                    IF (NUIDUSO = 3) THEN
+                      FLAGCOMMIT := FALSE;
+
+                      PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                                         IVAMENSAJENVL1     => 'Validando uso',
+                                                                         IVADETALLE         => 'No se puede otorgar descuento por no recoleccion puerta a puerta a usuario aforado');
+
+                    END IF;
+
+                    -- Se valida que el usuario no sea un multiusuario
+                    IF NUIDMULTIUSUARIO IS NULL THEN
+
+                      -- Se valida que el usuario cuente con unidades residenciales ocupadas
+                      nuCantAux := 0;
+
+                      OPEN cuCantUniOcupadas(TBCATASTRO(I).IDCONTRATOARQBS);
+                      FETCH cuCantUniOcupadas
+                        INTO nuCantAux;
+                      CLOSE cuCantUniOcupadas;
+
+                      IF nuCantAux = 0 THEN
+
+                        FLAGCOMMIT := FALSE;
+                        PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                                           IVAMENSAJENVL1     => 'Validando Unidades desocupadas',
+                                                                           IVADETALLE         => 'No se puede otorgar descuento por no recoleccion puerta a puerta a usuarios con unidades ocupadas en cero');
+
+                      END IF;
+
+                    ELSE
+
+                      FLAGCOMMIT := FALSE;
+                      PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                                         IVAMENSAJENVL1     => 'Validando multiusuario',
+                                                                         IVADETALLE         => 'No se puede otorgar descuento por no recoleccion puerta a puerta a usuario multiusutario');
+
+                    END IF;
+
+                  ELSE
+                    --<<
+                    -- Se notifica que solo puede ser valor de S o N
+                    -->>
+                    FLAGCOMMIT := FALSE;
+                    PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                                       IVAMENSAJENVL1     => 'Validando descuento por no recoleccion',
+                                                                       IVADETALLE         => 'El valor no puede ser diferente de N o S');
+                  END IF;
+
+                END IF;
+
+                --<<
+                -- Validaciones para la actualizacion del tipo de predio
+                -->>
+
+                -- Validamos que los campos de madre comunitaria, consevacion arquitectonica, vivienda de interes prioritario
+                -- y madre comunitaria sean marcados en S o N
+                IF (UPPER(TBCATASTRO(I).MADRECOMUNITARIA) <> 'S' AND
+                   UPPER(TBCATASTRO(I).MADRECOMUNITARIA) <> 'N') OR
+                   (UPPER(TBCATASTRO(I).CONSERVACIONARQU) <> 'S' AND
+                   UPPER(TBCATASTRO(I).CONSERVACIONARQU) <> 'N') OR
+                   (UPPER(TBCATASTRO(I).VIVIENDADEINTERE) <> 'S' AND
+                   UPPER(TBCATASTRO(I).VIVIENDADEINTERE) <> 'N') OR
+                   (UPPER(TBCATASTRO(I).SINANIMOLUCRO) <> 'S' AND
+                   UPPER(TBCATASTRO(I).SINANIMOLUCRO) <> 'N') THEN
+
+                  FLAGCOMMIT := FALSE;
+
+                  PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.nubloqueanteNegocio,
+                                                                     IVAMENSAJENVL1     => 'Marcacion descuento',
+                                                                     IVADETALLE         => 'los datos de marcacion deben ser S o N');
+
+                END IF;
+
+                --<<
+                -- Validamos cual es el tipo de predio marcado
+                -->>
+                nuvalidacantidad := 0;
+
+                IF UPPER(TBCATASTRO(I).MADRECOMUNITARIA) = 'S' THEN
+                  --<<
+                  -- Asignamos el tipo de predio marcado
+                  -->>
+                  nuvalidadescuento := 1;
+                  nuvalidacantidad  := nuvalidacantidad + 1;
+
+                END IF;
+
+                IF UPPER(TBCATASTRO(I).CONSERVACIONARQU) = 'S' THEN
+                  --<<
+                  -- Validamos que el predio cuente con almenos una unidad residencial ocupada
+                  -- para permitir el cambio del tipo de predio.
+                  -->>
+                  nuCantAux := 0;
+                  OPEN cuCantUniResidenciales(TBCATASTRO(I).IDCONTRATOARQBS);
+                  FETCH cuCantUniResidenciales
+                    INTO nuCantAux;
+                  CLOSE cuCantUniResidenciales;
+
+                  -- Valido que exista almenos una unidad habitacional
+                  IF nuCantAux > 0 THEN
+                    --<<
+                    -- Asignamos el tipo de predio marcado
+                    -->>
+                    nuvalidadescuento := 2;
+                    nuvalidacantidad  := nuvalidacantidad + 1;
+
+                  ELSE
+                    -- Notificamos que no se puede cambiar el tipo de predio
+                    FLAGCOMMIT                                := FALSE;
+                    PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+                    PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                                       IVAMENSAJENVL1     => 'Validando Tipo de Predio',
+                                                                       IVADETALLE         => 'No se puede cambiar el tipo de predio a conservacion arquitectonica. El predio No cuenta con unidades residenciales ocupadas.');
+                  END IF;
+
+                END IF;
+
+                IF upper(TBCATASTRO(I).VIVIENDADEINTERE) = 'S' THEN
+                  --<<
+                  -- Validamos que el predio cuente con almenos una unidad residencial ocupada
+                  -- para permitir el cambio del tipo de predio.
+                  -->>
+                  nuCantAux := 0;
+                  OPEN cuCantUniResidenciales(TBCATASTRO(I).IDCONTRATOARQBS);
+                  FETCH cuCantUniResidenciales
+                    INTO nuCantAux;
+                  CLOSE cuCantUniResidenciales;
+
+                  -- Valido que exista almenos una unidad habitacional
+                  IF nuCantAux > 0 THEN
+                    --<<
+                    -- Asignamos el tipo de predio marcado
+                    -->>
+                    nuvalidadescuento := 3;
+                    nuvalidacantidad  := nuvalidacantidad + 1;
+
+                  ELSE
+                    -- Notificamos que no se puede cambiar el tipo de predio
+                    FLAGCOMMIT                                := FALSE;
+                    PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+                    PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                                       IVAMENSAJENVL1     => 'Validando Tipo de Predio',
+                                                                       IVADETALLE         => 'No se puede cambiar el tipo de predio a vivienda de interes prioritario. El predio No cuenta con unidades residenciales ocupadas.');
+                  END IF;
+                END IF;
+
+                IF UPPER(TBCATASTRO(I).SINANIMOLUCRO) = 'S' THEN
+                  --<<
+                  -- Asignamos el tipo de predio marcado
+                  -->>
+                  nuvalidadescuento := 4;
+                  nuvalidacantidad  := nuvalidacantidad + 1;
+                END IF;
+
+                --<<
+                -- Validamos si marcaron mas de un tipo de predio
+                -->>
+                IF nuvalidacantidad > 1 THEN
+                  FLAGCOMMIT := FALSE;
+                  PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUINFORMATIVO,
+                                                                     IVAMENSAJENVL1     => 'Marcacion descuento',
+                                                                     IVADETALLE         => 'Solo se puede marcar 1 opcion madre comunitaria o conservacion arquitectonica o vivienda interes prioritaria o sin animo de lucro');
+
+                END IF;
+
+                /*ELSE
+
+                FLAGCOMMIT                                := FALSE;
+                PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+                PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                                   IVAMENSAJENVL1     => 'Los datos uso, estrato, cant hab, cant des principales y secundarios son obligatorios',
+                                                                   IVADETALLE         => NULL);*/
+
+              END IF;
+            END IF;
+
+          END IF;
+
+          IF TBCATASTRO(I).USOPPAL > 2 AND TBCATASTRO(I).USOPPAL <> 33 AND TBCATASTRO(I).USOPPAL <> 34 AND
+              (TBCATASTRO(I).AFOROGRANP IS NULL OR TBCATASTRO(I).DENSIDADGRANP IS NULL OR TBCATASTRO(I).TIPOAFORO IS NULL) THEN
+
+            PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+            FLAGCOMMIT                                := FALSE;
+
+            PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                               IVAMENSAJENVL1     => 'Si el uso principal es 3-gran productor debe ingresar aforo, tipo aforo y densidad',
+                                                               IVADETALLE         => NULL);
+          END IF;
+
+          IF TBCATASTRO(I).AFOROGRANP IS NOT NULL AND TBCATASTRO(I).DENSIDADGRANP IS NOT NULL AND TBCATASTRO(I).TIPOAFORO IS NOT NULL THEN
+
+            IF TBCATASTRO(I).USOPPAL <> 3 THEN
+
+              FLAGCOMMIT                                := FALSE;
+              PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+              PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                                 IVAMENSAJENVL1     => 'Validando aforo, tipo aforo y densidad',
+                                                                 IVADETALLE         => 'El uso primario debe ser 3-Gran productor');
+
+            END IF;
+
+          END IF;
+
+          --<< Johancm 26/04/2022
+          -- Valido que el DINC sea S o N.   Toneladas y Dinc son Obligatorios entre si
+          -- S=Descuento aprovechamiento N=No hace descuento
+          -->>
+          -- Valido si el dinc es diferente de vacio para relizar la validacion
+          IF TBCATASTRO(I).DINC IS NOT NULL AND TBCATASTRO(I).TONAPROVE IS NOT NULL THEN
+            -- Valido si el dato ingresado es diferente de S y N. De cumplir la condicion se
+            -- debe de generar error indicando que solo se permite ingresar S o N
+            TBCATASTRO(I).DINC := UPPER(TBCATASTRO(I).DINC);
+
+            IF TBCATASTRO(I).DINC <> 'S' AND TBCATASTRO(I).DINC <> 'N' THEN
+              FLAGCOMMIT                                := FALSE;
+              PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+              PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                                 IVAMENSAJENVL1     => 'Validando Marcacion DINC',
+                                                                 IVADETALLE         => 'Solo se puede marcar S(Descuento aprovechamiento) o N (No hace descuento)');
+            END IF;
+
+            -- Si almenos uno de los dos cuenta con valor se genera error
+          ELSIF TBCATASTRO(I).DINC IS NOT NULL OR TBCATASTRO(I).TONAPROVE IS NOT NULL THEN
+            FLAGCOMMIT                                := FALSE;
+            PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+            PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                               IVAMENSAJENVL1     => 'Validando grupo de aprovechamiento',
+                                                               IVADETALLE         => 'Los datos de Aforo de aprovechamiento y Dinc son obligatorios entre si.');
+
+          END IF;
+
+          --<<
+          -- Se valida el codigo del barrio
+          -->>
+          IF  TBCATASTRO(I).CODBARRIO IS NOT NULL THEN
+
+            IF NOT Pkg_Mdcabarrio.fboExiste(TBCATASTRO(I).CODBARRIO) THEN
+
+              PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1     =>  PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                                  IVAMENSAJENVL1        =>  'Validando el barrio',
+                                                                  IVADETALLE            =>  'El barrio no existe|Barrio archivo:' ||
+                                                                                            TBCATASTRO(I).CODBARRIO
+                                                                );
+
+              FLAGCOMMIT  :=  FALSE;
+
+            END IF;
+
+          END IF;
+          --<<
+          -- Se valida el codigo del depatamento  y Ciudad
+          -->>
+          IF TBCATASTRO(I).IDDEPARTAMENTO IS NOT NULL  or  TBCATASTRO(I).IDCIUDAD IS NOT NULL  THEN
+
+              IF  TBCATASTRO(I).IDDEPARTAMENTO IS NOT NULL THEN
+               SELECT COUNT(*) INTO nuValiDeptCui FROM  ARQPROD.CADEPARTAM WHERE IDDEPARTAMENTO =TBCATASTRO(I).IDDEPARTAMENTO;
+
+                  IF nuValiDeptCui =0 THEN
+
+                    FLAGCOMMIT                                := FALSE;
+                    PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+                    PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                                      IVAMENSAJENVL1     => 'Validando departamento',
+                                                                      IVADETALLE         => 'El depatamento '|| TBCATASTRO(I).IDDEPARTAMENTO  ||' no existe');
+                  END IF;
+
+                 IF TBCATASTRO(I).IDCIUDAD IS NOT NULL  THEN
+
+                    SELECT count(*) INTO nuValiDeptCui  FROM ARQPROD.CACIUDAD c   WHERE IDDEPARTAMENTO =TBCATASTRO(I).IDDEPARTAMENTO AND IDCIUDAD  =TBCATASTRO(I).IDCIUDAD;
+
+                      IF nuValiDeptCui =0 THEN
+
+                        FLAGCOMMIT                                := FALSE;
+                        PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+                        PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                                          IVAMENSAJENVL1     => 'Validando Ciudad ',
+                                                                          IVADETALLE         => 'La Ciudad '|| TBCATASTRO(I).IDCIUDAD  ||' no existe  en el departamento ' || TBCATASTRO(I).IDDEPARTAMENTO );
+                      END IF;
+
+                  END IF;
+              END IF ;
+
+          END IF;
+
+          --<<
+          -- Se valida el  tipo de documento
+          -->>
+          IF TBCATASTRO(I).IDTIPODOCUMENTO IS NOT NULL   THEN
+
+                SELECT count(*) INTO nuValiTipoDoc FROM  ARQPROD.CATIPODOCUMENTO c WHERE ABREVIACION =UPPER(trim(TBCATASTRO(I).IDTIPODOCUMENTO));
+
+                  IF nuValiTipoDoc =0 THEN
+                    FLAGCOMMIT                                := FALSE;
+                    PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+                    PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                                      IVAMENSAJENVL1     => 'Validando tipo de identificacion',
+                                                                      IVADETALLE         => 'El tipo de identificacion '|| TBCATASTRO(I).IDTIPODOCUMENTO  ||' no existe');
+                  END IF;
+          END IF;
+		            --<<
+          -- Se valida el  tipo de documento
+          -->>
+          IF TBCATASTRO(I).IDTIPOZONA IS NOT NULL   THEN
+
+                SELECT count(*) INTO nuValiTipoZona FROM  ARQPROD.CATIPOZONA c WHERE IDTIPOZONA =trim(TBCATASTRO(I).IDTIPOZONA);
+
+                  IF nuValiTipoZona =0 THEN
+                    FLAGCOMMIT                                := FALSE;
+                    PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+                    PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                                      IVAMENSAJENVL1     => 'Validando tipo de zona del predio',
+                                                                      IVADETALLE         => 'El tipo de zona '|| TBCATASTRO(I).IDTIPOZONA  ||' no existe');
+                  END IF;
+          END IF;		
+        END IF;
+
+      END LOOP;
+
+    END IF;
+
+    --------------------------------------------------------------------------------------------------------------------------------------
+    --<<
+    -- De no generarse ningun error en las validaciones, procedemos con las actualizaciones al catastro.
+    -->>
+    IF FLAGCOMMIT THEN
+      IF (TBCATASTRO.COUNT > 0) THEN
+
+        FOR J IN TBCATASTRO.FIRST .. TBCATASTRO.LAST LOOP
+          nuvalidadescuento := 0;
+          nuvalidacantidad  := 0;
+
+          IF TBCATASTRO(J).IDCONTRATOARQBS IS NOT NULL THEN
+
+            NUIDCONTRATO := PKG_ACTUADATOSCATASTRO.
+                            FNU_GETIDCONTRATO(INUIDCONTRATO => TBCATASTRO(J).IDCONTRATOARQBS);
+
+          END IF;
+
+          PKG_ESTRUCTURA_MENSAJES_LOG.INULINEA      := (J + 1);
+          PKG_ESTRUCTURA_MENSAJES_LOG.IVALINEA      := PKG_CARGAARCHIVO.VTYLINE(J + 1).VALINEA;
+          PKG_ESTRUCTURA_MENSAJES_LOG.INUIDARCHIVO  := INUIDARCHIVO;
+          PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+
+          -->>
+          -- 10/10/2022 FabricaSoftware/NicolasViana 
+          -- Se verifica que exista el producto
+          -->>
+          IF  TBCATASTRO(J).USOPPAL IS NOT NULL 
+              AND TBCATASTRO(J).IDPRODUCTO IS NOT NULL 
+              AND TBCATASTRO(J).ESTRATOPPAL IS NOT NULL 
+              AND TBCATASTRO(J).CAUNIDAHABITAPPAL IS NOT NULL 
+              AND TBCATASTRO(J).CAUNIDADESOCUPPAL IS NOT NULL 
+              AND TBCATASTRO(J).USOSECUND IS NULL 
+              AND TBCATASTRO(J).ESTRATOSECUND IS NULL 
+              AND TBCATASTRO(J).CAUNIDAHABITASECUND IS NULL 
+              AND TBCATASTRO(J).CAUNIDADESOCUSECUND IS NULL 
+          THEN
+
+            PRC_ACTUSOXESTRXUNIDHABDES(INUCONTRATO      =>  NUIDCONTRATO,
+                                        INUIDPRODUCTO   =>  TBCATASTRO(J).IDPRODUCTO,
+                                        INUIDUSO        =>  TBCATASTRO(J).USOPPAL,                                        
+                                        INUESTRATO      =>  TBCATASTRO(J).ESTRATOPPAL,
+                                        INUUNIDADHAB    =>  TBCATASTRO(J).CAUNIDAHABITAPPAL,
+                                        INUUNIDADDES    =>  TBCATASTRO(J).CAUNIDADESOCUPPAL,
+                                        OVAMENSAJE      =>  OVAMENSAJE,
+                                        ONUERRO         =>  ONUERROR
+                                      );
+
+            IF ONUERROR <> 0 THEN
+              COMMIT;
+              IF FLAGCOMMIT = TRUE THEN
+                PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+                PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUINFORMATIVO,
+                                                                   IVAMENSAJENVL1     => OVAMENSAJE,
+                                                                   IVADETALLE         => 'Usuario:' ||
+                                                                                         NOMBREUSER);
+
+              END IF;
+            ELSE
+
+              FLAGCOMMIT                                := FALSE;
+              PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+              PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                                 IVAMENSAJENVL1     => OVAMENSAJE,
+                                                                 IVADETALLE         => 'Usuario:' ||
+                                                                                       NOMBREUSER);
+
+            END IF;
+          ELSE
+            -->>
+            -- 10/10/2022 FabricaSoftware/NicolasViana 
+            -- Se verifica que exista el producto
+            -->>
+            IF  TBCATASTRO(J).USOSECUND IS NOT NULL 
+                AND TBCATASTRO(J).IDPRODUCTO IS NOT NULL 
+                AND TBCATASTRO(J).ESTRATOSECUND IS NOT NULL 
+                AND TBCATASTRO(J).CAUNIDAHABITASECUND IS NOT NULL 
+                AND TBCATASTRO(J).CAUNIDADESOCUSECUND IS NOT NULL 
+                AND TBCATASTRO(J).USOPPAL IS NOT NULL 
+                AND TBCATASTRO(J).ESTRATOPPAL IS NOT NULL 
+                AND TBCATASTRO(J).CAUNIDAHABITAPPAL IS NOT NULL 
+                AND TBCATASTRO(J).CAUNIDADESOCUPPAL IS NOT NULL 
+            THEN
+
+              PRC_ACTUSOXESTRXUNIDHABDESSEC(INUCONTRATO     => NUIDCONTRATO,
+                                            INUIDPRODUCTO   =>  TBCATASTRO(J).IDPRODUCTO,
+                                            INUIDUSO        =>  TBCATASTRO(J).USOPPAL,
+                                            INUESTRATO      =>  TBCATASTRO(J).ESTRATOPPAL,
+                                            INUUNIDADHAB    =>  TBCATASTRO(J).CAUNIDAHABITAPPAL,
+                                            INUUNIDADDES    =>  TBCATASTRO(J).CAUNIDADESOCUPPAL,
+                                            INUIDUSOSEC     =>  TBCATASTRO(J).USOSECUND,
+                                            INUESTRATOSEC   =>  TBCATASTRO(J).ESTRATOSECUND,
+                                            INUUNIDADHABSEC =>  TBCATASTRO(J).CAUNIDAHABITASECUND,
+                                            INUUNIDADDESSEC =>  TBCATASTRO(J).CAUNIDADESOCUSECUND,
+                                            OVAMENSAJE      =>  OVAMENSAJE,
+                                            OVAMENSAJE2     =>  OVAMENSAJE2,
+                                            OVAMENSAJE3     =>  OVAMENSAJE3,
+                                            ONUERRO         =>  ONUERROR);
+
+              IF ONUERROR <> 0 THEN
+                IF FLAGCOMMIT = TRUE THEN
+                  PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+                  PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUINFORMATIVO,
+                                                                     IVAMENSAJENVL1     => OVAMENSAJE,
+                                                                     IVADETALLE         => 'Usuario:' ||
+                                                                                           NOMBREUSER);
+
+                  PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+                  PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUINFORMATIVO,
+                                                                     IVAMENSAJENVL1     => OVAMENSAJE2,
+                                                                     IVADETALLE         => 'Usuario:' ||
+                                                                                           NOMBREUSER);
+
+                END IF;
+              ELSE
+                FLAGCOMMIT                                := FALSE;
+                PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+                PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                                   IVAMENSAJENVL1     => 'Validando uso y estrato secundario',
+                                                                   IVADETALLE         => OVAMENSAJE ||
+                                                                                         'Usuario:' ||
+                                                                                         NOMBREUSER);
+                PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+                PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                                   IVAMENSAJENVL1     => OVAMENSAJE2,
+                                                                   IVADETALLE         => 'Usuario:' ||
+                                                                                         NOMBREUSER);
+
+              END IF;
+
+            ELSE
+
+              ------
+
+              IF  TBCATASTRO(J).CICLO IS NOT NULL 
+                  OR TBCATASTRO(J).ESTADOTECNICO IS NOT NULL 
+                  OR TBCATASTRO(J).DESCUENTOXNORECO IS NOT NULL 
+                  OR TBCATASTRO(J).MADRECOMUNITARIA IS NOT NULL 
+                  OR TBCATASTRO(J).CONSERVACIONARQU IS NOT NULL 
+                  OR TBCATASTRO(J).VIVIENDADEINTERE IS NOT NULL 
+                  OR TBCATASTRO(J).SINANIMOLUCRO IS NOT NULL 
+                  OR TBCATASTRO(J).TONAPROVE IS NOT NULL 
+              THEN
+
+                IF  TBCATASTRO(J).CICLO IS NOT NULL AND TBCATASTRO(J).IDPRODUCTO IS NOT NULL
+                THEN
+                  PRC_ACTUALIZACICLO(INUIDCONTRATO  =>  NUIDCONTRATO,
+                                      INUIDPRODUCTO =>  TBCATASTRO(J).IDPRODUCTO,
+                                      INUIDCICLO    =>  TBCATASTRO(J).CICLO,
+                                      OVAMENSAJE    =>  OVAMENSAJE,
+                                      ONUERROR      =>  ONUERROR
+                                    );
+
+                  IF ONUERROR <> 0 THEN
+
+                    --IF FLAGCOMMIT = TRUE THEN
+
+                    PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+                    PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUINFORMATIVO,
+                                                                       IVAMENSAJENVL1     => 'Validando ciclo',
+                                                                       IVADETALLE         => OVAMENSAJE ||
+                                                                                             '|usuario:' ||
+                                                                                             NOMBREUSER);
+                    -- END IF;
+
+                  END IF;
+                END IF;
+
+                IF  TBCATASTRO(J).ESTADOTECNICO IS NOT NULL AND TBCATASTRO(J).IDPRODUCTO IS NOT NULL
+                THEN
+                  PRC_ACTUALIZAESTATECNI(INUIDCONTRATO    =>  NUIDCONTRATO,
+                                          INUIDPRODUCTO   =>  TBCATASTRO(J).IDPRODUCTO,
+                                          INUESTATECNI    =>  TBCATASTRO(J).ESTADOTECNICO,
+                                          OVAMENSAJE      =>  OVAMENSAJE,
+                                          ONUERROR        =>  ONUERROR1
+                                        );
+
+                  IF ONUERROR1 <> 0 THEN
+
+                    -- IF FLAGCOMMIT = TRUE THEN
+                    PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+                    PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUINFORMATIVO,
+                                                                       IVAMENSAJENVL1     => 'Validando estado tecnico',
+                                                                       IVADETALLE         => OVAMENSAJE ||
+                                                                                             '|usuario:' ||
+                                                                                             NOMBREUSER);
+                    --  END IF;
+                  END IF;
+                END IF;
+
+                --<<
+                -- Inicia Proceso para la actualizacion del Tipo de Predio
+                -- valiodo si tiene marcacion en alguna caracterizacion especial
+                -->>
+                IF  TBCATASTRO(J).MADRECOMUNITARIA IS NOT NULL 
+                    OR TBCATASTRO(J).CONSERVACIONARQU IS NOT NULL 
+                    OR TBCATASTRO(J).VIVIENDADEINTERE IS NOT NULL 
+                    OR TBCATASTRO(J).SINANIMOLUCRO IS NOT NULL 
+                THEN
+
+                  nuvalidacantidad := NULL;
+
+                  IF UPPER(TBCATASTRO(J).MADRECOMUNITARIA) = 'S' THEN
+                    nuvalidadescuento := 1;
+
+                    nuvalidacantidad := nuvalidacantidad + 1;
+
+                    UPDATE    CAPREDIO
+                    SET       IDTIPOPREDIO      =   1,
+                              HOGAR_ICBF        =   'S',
+                              VIVIENDA_INTERES  =   'N',
+                              COMUNITARIO       =   'S'
+                    WHERE     IDPREDIO          =   (
+                      SELECT  IDPREDIO
+                      FROM    CACONTRATO
+                      WHERE   IDCONTRATO  =   TBCATASTRO(J).IDCONTRATOARQBS
+                    );
+
+                  END IF;
+
+                  IF UPPER(TBCATASTRO(J).CONSERVACIONARQU) = 'S' THEN
+                    nuvalidadescuento := 2;
+                    nuvalidacantidad  := nuvalidacantidad + 1;
+
+                    UPDATE CAPREDIO
+                       SET IDTIPOPREDIO     = 2,
+                           HOGAR_ICBF       = 'N',
+                           VIVIENDA_INTERES = 'N'
+                     WHERE IDPREDIO =
+                           (SELECT IDPREDIO
+                              FROM CACONTRATO
+                             WHERE IDCONTRATO = TBCATASTRO(J).IDCONTRATOARQBS);
+
+                  END IF;
+
+                  IF upper(TBCATASTRO(J).VIVIENDADEINTERE) = 'S' THEN
+                    nuvalidadescuento := 3;
+                    nuvalidacantidad  := nuvalidacantidad + 1;
+
+                    UPDATE CAPREDIO
+                       SET IDTIPOPREDIO     = 3,
+                           HOGAR_ICBF       = 'N',
+                           VIVIENDA_INTERES = 'S'
+                     WHERE IDPREDIO =
+                           (SELECT IDPREDIO
+                              FROM CACONTRATO
+                             WHERE IDCONTRATO = TBCATASTRO(J).IDCONTRATOARQBS);
+
+                  END IF;
+
+                  IF UPPER(TBCATASTRO(J).SINANIMOLUCRO) = 'S' THEN
+                    nuvalidadescuento := 4;
+                    nuvalidacantidad  := nuvalidacantidad + 1;
+
+                    UPDATE CAPREDIO
+                       SET IDTIPOPREDIO     = 4,
+                           HOGAR_ICBF       = 'N',
+                           VIVIENDA_INTERES = 'N'
+                     WHERE IDPREDIO =
+                           (SELECT IDPREDIO
+                              FROM CACONTRATO
+                             WHERE IDCONTRATO = TBCATASTRO(J).IDCONTRATOARQBS);
+
+                  END IF;
+
+                  IF UPPER(TBCATASTRO(J).MADRECOMUNITARIA) = 'N' /*AND
+                     UPPER(TBCATASTRO(J).SINANIMOLUCRO) = 'N' AND
+                     UPPER(TBCATASTRO(J).CONSERVACIONARQU) = 'N' AND
+                     upper(TBCATASTRO(J).VIVIENDADEINTERE) = 'N'*/ THEN
+
+                    nuvalidadescuento := 0;
+
+                    UPDATE CAPREDIO
+                       SET IDTIPOPREDIO     = 0,
+                           HOGAR_ICBF       = 'N',
+                           VIVIENDA_INTERES = 'N',
+                           COMUNITARIO      = 'N'
+                     WHERE IDPREDIO =
+                           (SELECT IDPREDIO
+                              FROM CACONTRATO
+                             WHERE IDCONTRATO = TBCATASTRO(J).IDCONTRATOARQBS);
+
+                  END IF;
+
+                  IF nuvalidadescuento = 1 THEN
+
+                    PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUINFORMATIVO,
+                                                                       IVAMENSAJENVL1     => 'Marcacion descuento',
+                                                                       IVADETALLE         => 'Se ha marcado para descuento madre comunitaria');
+
+                  END IF;
+
+                  IF nuvalidadescuento = 2 THEN
+
+                    PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUINFORMATIVO,
+                                                                       IVAMENSAJENVL1     => 'Marcacion descuento',
+                                                                       IVADETALLE         => 'Se ha marcado para descuento predio conservacion arquitectonica');
+
+                  END IF;
+
+                  IF nuvalidadescuento = 3 THEN
+                    PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUINFORMATIVO,
+                                                                       IVAMENSAJENVL1     => 'Marcacion descuento',
+                                                                       IVADETALLE         => 'Se ha marcado para descuento vivienda interes prioritario');
+
+                  END IF;
+
+                  IF nuvalidadescuento = 4 THEN
+
+                    PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUINFORMATIVO,
+                                                                       IVAMENSAJENVL1     => 'Marcacion descuento',
+                                                                       IVADETALLE         => 'Se ha marcado para descuento sin animo de lucro');
+
+                  END IF;
+
+                  IF nuvalidadescuento = 0 THEN
+
+                    PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUINFORMATIVO,
+                                                                       IVAMENSAJENVL1     => 'Marcacion descuento',
+                                                                       IVADETALLE         => 'Se ha marcado el predio no aplica en la caracterizacion especial');
+
+                  END IF;
+                END IF;
+
+              END IF;
+
+            END IF;
+
+          END IF;
+
+          IF  TBCATASTRO(J).AFOROGRANP IS NOT NULL
+              AND TBCATASTRO(J).IDPRODUCTO IS NOT NULL 
+              AND TBCATASTRO(J).DENSIDADGRANP IS NOT NULL 
+              AND TBCATASTRO(J).TIPOAFORO IS NOT NULL 
+          THEN
+
+            -->>
+            -- 10/10/2022 FabricaSoftware/NicolasViana 
+            -- Se envia el Id del producto y la fecha de ultimo aforo 
+            -->>
+            PRC_ACTUALIZAAFORODENSIDADGP(INUIDCONTRATO    =>  NUIDCONTRATO,
+                                          INUIDPRODUCTO   =>  TBCATASTRO(J).IDPRODUCTO,
+                                          INUAFORO        =>  TBCATASTRO(J).AFOROGRANP,
+                                          INUDENSIDAD     =>  TBCATASTRO(J).DENSIDADGRANP,
+                                          INUIDTIPOAFORO  =>  TBCATASTRO(J).TIPOAFORO,
+                                          INUFECHAULTCAMB =>  TBCATASTRO(J).FECHAULTCAMB,
+                                          OVAMENSAJE      =>  OVAMENSAJE,
+                                          ONUERROR        =>  ONUERROR
+                                        );
+
+            IF ONUERROR = -1 THEN
+
+              IF FLAGCOMMIT = TRUE THEN
+                PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NUIDCONTRATO;
+                PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUINFORMATIVO,
+                                                                   IVAMENSAJENVL1     => OVAMENSAJE,
+                                                                   IVADETALLE         => 'Usuario:' ||
+                                                                                         NOMBREUSER);
+              END IF;
+
+            END IF;
+
+          END IF;
+
+          --<< Johancm Fecha 26/04/2022 -->>
+
+          --<<
+          -- JohanCm 04/03/2022
+          -- Actualizacion de marcacion descuento por no recoleccion puerta a puerta
+
+          -- 10/10/2022 FabricaSoftware/NicolasViana 
+          -- Se envia el Id del producto
+          -->>
+
+          IF  TBCATASTRO(J).DESCUENTOXNORECO IS NOT NULL
+              AND TBCATASTRO(J).IDPRODUCTO IS NOT NULL
+          THEN
+            -- Pasamos a mayuscula el parametro ingresado
+            TBCATASTRO(J).DESCUENTOXNORECO := UPPER(TBCATASTRO(J).DESCUENTOXNORECO);
+
+            OPEN CUVALIDACONPRO(TBCATASTRO(J).IDCONTRATOARQBS, TBCATASTRO(J).IDPRODUCTO);
+            FETCH CUVALIDACONPRO
+              INTO NUIDCONTRATO1, NUIDPRODUCTO, NUIDMULTIUSUARIO;
+            CLOSE CUVALIDACONPRO;
+
+            IF TBCATASTRO(J).DESCUENTOXNORECO = 'N' OR TBCATASTRO(J).DESCUENTOXNORECO = 'S' THEN
+              -- Se valida que el usuario cuente con unidades residenciales ocupadas
+              nuCantAux := 0;
+
+              OPEN cuCantUniOcupadas(TBCATASTRO(J).IDCONTRATOARQBS);
+              FETCH cuCantUniOcupadas
+                INTO nuCantAux;
+              CLOSE cuCantUniOcupadas;
+
+              UPDATE FAPRODCOJUN
+                 SET NORECOLEPUER = TBCATASTRO(J).DESCUENTOXNORECO
+               WHERE IDPRODUCTO = NUIDPRODUCTO;
+
+              IF (SQL%ROWCOUNT > 0) THEN
+                PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUINFORMATIVO,
+                                                                   IVAMENSAJENVL1     => 'Marcacion descuento',
+                                                                   IVADETALLE         => 'Se ha marcado para descuento por no recoleccion');
+              END IF;
+            END IF;
+
+          END IF;
+
+          --<< Johancm 26/04/2022
+          -- Inicio Actualizacion a las toneladas de aprovechamiento
+          -- Es requerido tanto el Dinc como las toneladas de aprovechamiento para ingresar el registro
+
+          -- 10/10/2022 FabricaSoftware/NicolasViana 
+          -- Se envia el Id del producto
+          -->>
+          IF  TBCATASTRO(J).DINC IS NOT NULL 
+              AND TBCATASTRO(J).IDPRODUCTO IS NOT NULL
+              AND TBCATASTRO(J).TONAPROVE IS NOT NULL
+          THEN
+
+            OPEN CUVALIDACONPRO(TBCATASTRO(J).IDCONTRATOARQBS, TBCATASTRO(J).IDPRODUCTO);
+            FETCH CUVALIDACONPRO
+              INTO NUIDCONTRATO1, NUIDPRODUCTO, NUIDMULTIUSUARIO;
+            CLOSE CUVALIDACONPRO;
+
+            --<<
+            -- Actualiza todas las tonaleadas en estado N.
+            -->>
+            UPDATE facargaprove
+               SET ESTADO = 'N'
+             WHERE contrato = TBCATASTRO(J).IDCONTRATOARQBS
+               AND producto = NUIDPRODUCTO;
+
+            vgFacargaprove.IDFACARGAPROVE := SEQ_FACARGAPROVE.nextval;
+            vgFacargaprove.TONEAPRO       := TO_NUMBER(TBCATASTRO(J).TONAPROVE);
+            vgFacargaprove.Dinc           := TBCATASTRO(J).DINC;
+            vgFacargaprove.CONTRATO       := TBCATASTRO(J).IDCONTRATOARQBS;
+            vgFacargaprove.PRODUCTO       := NUIDPRODUCTO;
+            vgFacargaprove.ESTADO         := 'S';
+            vgFacargaprove.FECHACARGUE    := SYSDATE;
+
+            BEGIN
+
+              INSERT INTO facargaprove
+                (IDFACARGAPROVE,
+                 dinc,
+                 TONEAPRO,
+                 CONTRATO,
+                 PRODUCTO,
+                 ESTADO,
+                 FECHACARGUE)
+              VALUES
+                (vgFacargaprove.IDFACARGAPROVE,
+                 vgFacargaprove.Dinc,
+                 vgFacargaprove.TONEAPRO,
+                 vgFacargaprove.CONTRATO,
+                 vgFacargaprove.PRODUCTO,
+                 vgFacargaprove.ESTADO,
+                 vgFacargaprove.FECHACARGUE);
+
+              IF SQL%ROWCOUNT > 0 THEN
+                PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUINFORMATIVO,
+                                                                   IVAMENSAJENVL1     => 'Insertado aforo aprovechamiento',
+                                                                   IVADETALLE         => 'se actualizo el aforo de aprovechamiento|Aforo:' ||
+                                                                                         vgFacargaprove.TONEAPRO ||
+                                                                                         '|Dinc: ' ||
+                                                                                         vgFacargaprove.dinc || '|');
+
+              END IF;
+
+            EXCEPTION
+
+              WHEN OTHERS THEN
+                --<<
+                -- Se revierten los cambios generados si hay una excepcion.
+                -->>
+                -- ROLLBACK;
+
+                PKG_SGERRORLOG.PRC_SGREGERROR(VAMODULO           => 'FA',
+                                              VAMETODO           => 'PKG_INTEGRACIONES_SERAMBIENTAL.ACTUADATOSCATASTRO',
+                                              VAOBSERVACION      => 'ERROR NO CONTROLADO.',
+                                              NUCODIGOMENSAJE    => 1,
+                                              VAERROR            => SQLERRM,
+                                              VABACKTRACE        => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
+                                              ONUCODESEGUIMIENTO => NUCODERROR);
+
+                -- Se notifica al usuario que no se pudo ingresar las toneladas de aprovechamiento
+                PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUINFORMATIVO,
+                                                                   IVAMENSAJENVL1     => 'Ingresando aforo aprovechamiento',
+                                                                   IVADETALLE         => 'No se pudo ingresar el aforo de aprovechamiento|Aforo:' ||
+                                                                                         vgFacargaprove.TONEAPRO ||
+                                                                                         '|DINC:' ||
+                                                                                         vgFacargaprove.Dinc ||
+                                                                                         ' ERROR [' ||
+                                                                                         NUCODERROR ||
+                                                                                         '] - [ORA' ||
+                                                                                         SQLCODE || ']');
+
+            END;
+
+          END IF;
+
+          --<<
+          -- 10/10/2022 FabricaSoftware/NicolasViana
+          -- Se realiza la función para actualizar los datos del responsable del contrato
+          -->>
+          IF  TBCATASTRO(J).PRIMERNOMBRE IS NOT NULL
+              OR TBCATASTRO(J).SEGUNDONOMBRE IS NOT NULL
+              OR TBCATASTRO(J).PRIMERAPELLIDO IS NOT NULL
+              OR TBCATASTRO(J).SEGUNDOAPELLIDO IS NOT NULL
+              OR TBCATASTRO(J).CODBARRIO IS NOT NULL
+              OR TBCATASTRO(J).DIRECCION IS NOT NULL
+              OR TBCATASTRO(J).DIRECCIONCORRESPONDENCIA IS NOT NULL
+              OR TBCATASTRO(J).CELULAR IS NOT NULL
+              OR TBCATASTRO(J).EMAIL IS NOT NULL
+          THEN
+
+            --<<
+            -- Se obtienen el id del responsable del contrato según el cursor
+            -->>
+            OPEN CUIDPERSONACONTRATO(TBCATASTRO(J).IDCONTRATOARQBS);
+            FETCH CUIDPERSONACONTRATO
+              INTO NUIDPERSONA;
+            CLOSE CUIDPERSONACONTRATO;
+
+            PRC_ACTUALIZADATOSPERSONA(
+              INUIDCONTRATO   =>  NUIDCONTRATO,
+              INUIDPRODUCTO   =>  TBCATASTRO(J).IDPRODUCTO,
+              INUIDPERSONA    =>  NUIDPERSONA,
+              ITBCATASTRO     =>  TBCATASTRO(J),
+              OVAMENSAJE      =>  OVAMENSAJE,
+              ONUERROR        =>  ONUERROR
+            );
+
+            IF ONUERROR = -1 THEN
+              IF FLAGCOMMIT = TRUE THEN
+                PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO   :=  NUIDCONTRATO;
+                PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1   =>  PKG_ESTRUCTURA_MENSAJES_LOG.NUINFORMATIVO,
+                                                                    IVAMENSAJENVL1      =>  OVAMENSAJE,
+                                                                    IVADETALLE          =>  'Usuario:' || NOMBREUSER
+                                                                  );
+              END IF;
+            END IF;
+
+          END IF;
+
+          --<< DEA 
+          -- Actualiza tipo de documento
+          -->>
+          IF TBCATASTRO(J).IDTIPODOCUMENTO IS NOT NULL  THEN
+
+            /*
+            * 22/01/2024 - OscarO - 12435
+            */
+            UPDATE GEPERSONA SET IDTIPODOCUMENTO = (SELECT IDTIPODOCUMENTO  FROM  ARQPROD.CATIPODOCUMENTO c WHERE ABREVIACION =UPPER(trim( TBCATASTRO(J).IDTIPODOCUMENTO)))
+            WHERE IDPERSONA = (SELECT ca.IDPERSONA  FROM CACONTRATO c INNER JOIN CARESPOSERVI ca ON ca.IDRESPONSABLE = c.IDRESPONSABLE WHERE c.IDCONTRATO=TBCATASTRO(J).IDCONTRATOARQBS);
+
+          END IF;
+
+         --<< DEA
+          -- Actualiza numero de identificacion
+          -->>
+          IF TBCATASTRO(J).IDENTIFICACION IS NOT NULL and  TBCATASTRO(J).IDENTIFICACION > 1 THEN
+
+            /*
+            * 22/01/2024 - OscarO - 12435
+            */
+            UPDATE GEPERSONA SET IDENTIFICACION=TBCATASTRO(J).IDENTIFICACION
+            WHERE IDPERSONA = (SELECT ca.IDPERSONA  FROM CACONTRATO c INNER JOIN CARESPOSERVI ca ON ca.IDRESPONSABLE = c.IDRESPONSABLE WHERE c.IDCONTRATO=TBCATASTRO(J).IDCONTRATOARQBS);
+
+          END IF;
+
+          --<<DEA
+          -- Actualiza depatamente y cuidad
+          -->>
+          IF TBCATASTRO(J).IDDEPARTAMENTO IS NOT NULL  and TBCATASTRO(J).IDCIUDAD IS NOT NULL  THEN
+
+
+              UPDATE CAPREDIO SET IDDEPARTAMENTO=TBCATASTRO(J).IDDEPARTAMENTO ,
+                                  IDCIUDAD =TBCATASTRO(J).IDCIUDAD  
+              WHERE IDPREDIO =(SELECT c.IDPREDIO  FROM CACONTRATO c WHERE c.IDCONTRATO=TBCATASTRO(J).IDCONTRATOARQBS );
+
+
+              UPDATE CADIRECCION c SET  IDDEPARTAMENTO=TBCATASTRO(J).IDDEPARTAMENTO ,
+                                        IDCIUDAD =TBCATASTRO(J).IDCIUDAD 
+              WHERE c.IDPREDIO = (SELECT c.IDPREDIO  FROM CACONTRATO c WHERE c.IDCONTRATO=TBCATASTRO(J).IDCONTRATOARQBS);
+
+          END IF;
+
+          --<< DEA
+          -- Actualiza numero de predial
+          -->>
+          IF TBCATASTRO(J).NUMPREDIAL IS NOT NULL  THEN
+
+              UPDATE CAPREDIO SET NUMPREDIAL=TBCATASTRO(J).NUMPREDIAL 
+              WHERE IDPREDIO =(SELECT c.IDPREDIO  FROM CACONTRATO c WHERE c.IDCONTRATO=TBCATASTRO(J).IDCONTRATOARQBS );
+
+          END IF;
+          
+          --<< 
+          -- Actualiza TIPO DE ZONA
+          -->>
+          IF TBCATASTRO(J).IDTIPOZONA IS NOT NULL  THEN
+
+              UPDATE CAPREDIO SET TIPOZONA =TBCATASTRO(J).IDTIPOZONA 
+              WHERE IDPREDIO =(SELECT c.IDPREDIO  FROM CACONTRATO c WHERE c.IDCONTRATO=TBCATASTRO(J).IDCONTRATOARQBS );
+
+          END IF;
+
+           --<< DEA
+          -- Actualiza coordenadas
+          -->>
+          IF TBCATASTRO(J).COORX IS NOT NULL and  TBCATASTRO(J).COORY IS NOT NULL THEN
+
+              UPDATE CAPREDIO SET COORX=TBCATASTRO(J).COORX ,
+                                  COORY=TBCATASTRO(J).COORY
+              WHERE IDPREDIO =(SELECT c.IDPREDIO  FROM CACONTRATO c WHERE c.IDCONTRATO=TBCATASTRO(J).IDCONTRATOARQBS );
+          END IF;
+
+        END LOOP;
+
+      END IF;
+    END IF;
+
+    --<<
+    --Se valida el flag para realizar commit
+    -->>
+
+    IF FLAGCOMMIT = TRUE THEN
+
+      COMMIT;
+
+    ELSE
+
+      ROLLBACK;
+
+      PKG_ESTRUCTURA_MENSAJES_LOG.INULINEA      := NULL;
+      PKG_ESTRUCTURA_MENSAJES_LOG.IVALINEA      := NULL;
+      PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NULL;
+      PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                         IVAMENSAJENVL1     => 'Archivo no procesado',
+                                                         IVADETALLE         => 'No se realizo ningun cambio a la informacion');
+
+    END IF;
+
+  EXCEPTION
+
+    WHEN OTHERS THEN
+      --<<
+      -- Se revierten los cambios generados si hay una excepcion.
+      -->>
+      ROLLBACK;
+
+      PKG_SGERRORLOG.PRC_SGREGERROR(VAMODULO           => 'FA',
+                                    VAMETODO           => 'PKG_INTEGRACIONES_SERAMBIENTAL.PRC_NODEDADESENEL',
+                                    VAOBSERVACION      => 'ERROR NO CONTROLADO.',
+                                    NUCODIGOMENSAJE    => 1,
+                                    VAERROR            => SQLERRM,
+                                    VABACKTRACE        => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE,
+                                    ONUCODESEGUIMIENTO => NUCODERROR);
+
+      PKG_CARGAARCHIVO.PRC_LOG(INUIDARCHIVO => INUIDARCHIVO,
+                               INULINEA     => INULINEA,
+                               IVALINEA     => IVALINEA,
+                               IVAMENSAJE   => 'ERROR INESPERADO. POR FAVOR CONTACTE AL ADMINISTRADOR. ERROR [' ||
+                                               NUCODERROR || '] - [ORA' ||
+                                               SQLCODE || ']',
+                               IVATRAZA     => SQLERRM || '-' ||
+                                               DBMS_UTILITY.FORMAT_ERROR_BACKTRACE);
+
+  END PRC_ACTUADATOSCATASTRO;
+
+  PROCEDURE PRC_ACTUAMULTIUSER(INULINEA     IN NUMBER,
+                               IVALINEA     IN VARCHAR2,
+                               INUIDARCHIVO IN REARCH.IDREARCH%TYPE) IS
+    /**********************************************************************************
+      Copyright (c) 2021 Arquitecsoft S.A.S.
+
+      Nombre       : prc_actuamultiuser
+      Descripcion  : Funcion que se encarga de la creacion de multiusuarios por medio de un archivo plano.
+      Autor        :
+      Fecha        : 21/12/2021
+
+      Historial de Modificaciones
+      -----------------------------------------------------------------------------------
+      Fecha         Autor      Descripcion
+      =====         =======    ==========================================================
+
+
+    *************************************************************************************/
+    --<<
+    -- Types de tablas
+    -->>
+
+    VRGMUUS CAMULTIUSUARIOS%ROWTYPE;
+    VRGCAME CAMULTIPROD %ROWTYPE;
+
+    --<<
+    -- Variables
+    -->>
+    SBSEPARADOR VARCHAR2(2);
+    NUIDEX      NUMBER := 1;
+    NUIDEX1     NUMBER := 1;
+
+    DENSIDAD1    CAMULTIUSUARIOS.DENSIDAD%TYPE;
+    VOLUMEN      CAMULTIUSUARIOS.AFORO%TYPE;
+    CODIGOMULTI  CAMULTIUSUARIOS.IDMULTIUSUARIO%TYPE;
+    POLIZA       CACONTRATO.IDCONTRATO%TYPE;
+    PORCENTAJE   CAMULTIPROD.PORCENTAJE%TYPE;
+    PORCTOTAL    NUMBER := 0;
+    NUEXISTE     NUMBER := 0;
+    USO          CAUSO.IDUSO%TYPE;
+    ESTRATO      CAESTRATO.IDESTRATO%TYPE;
+    VALIESTRA    NUMBER;
+    PRODUCTO     CAPRODUCTOS.IDPRODUCTO%TYPE := 0;
+    TIPO_GESTION NUMBER;
+
+    VBOERROR BOOLEAN := FALSE;
+
+    CURSOR CUIDPRODUCTO(POLIZA_ID CACONTRATO.IDCONTRATO%TYPE) IS
+      SELECT P.IDPRODUCTO
+        FROM CAPRODUCTOS P
+       WHERE P.IDCONTRATO = POLIZA_ID
+         AND P.IDSERVICIO = 7;
+
+    CURSOR CUVALIDACAMULTIPRO(IDPRODUCTO1 CAPRODUCTOS.IDPRODUCTO%TYPE) IS
+      SELECT cm.idmultiusuario
+        FROM CAMULTIPROD cm
+       WHERE cm.IDPRODUCTO = IDPRODUCTO1;
+
+  BEGIN
+
+    --EXECUTE IMMEDIATE 'ALTER SESSION SET nls_numeric_characters=",. "';
+    --<<
+    -- Obtengo el separador de la linea del archivo
+    -->>
+    SBSEPARADOR := PKG_MDGEPARAMETRO.FVAGETPARAVAVA('SEPARADOR_FILE_CAGOSFACTURA'); -- ;
+    --<<
+    -- Recorre por linea el contenido del archivo
+    -->>
+
+    IF PKG_CARGAARCHIVO.VTYLINE.FIRST IS NOT NULL THEN
+
+      FOR NUIDX IN PKG_CARGAARCHIVO.VTYLINE.FIRST .. PKG_CARGAARCHIVO.VTYLINE.LAST LOOP
+
+        PKG_ESTRUCTURA_MENSAJES_LOG.INULINEA     := NUIDX;
+        PKG_ESTRUCTURA_MENSAJES_LOG.IVALINEA     := PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA;
+        PKG_ESTRUCTURA_MENSAJES_LOG.INUIDARCHIVO := INUIDARCHIVO;
+
+        IF (NUIDEX1 = 1) THEN
+
+          -- Continua con el proceso debido a que es el encabezado del archivo
+
+          NUIDEX1 := NUIDEX1 + 1;
+          CONTINUE;
+
+        ELSIF (NUIDEX1 = 2) THEN
+
+          --se toman los datos del multiusuario
+
+          CODIGOMULTI := PROBTDATOCSV(1,
+                                      SBSEPARADOR,
+                                      PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+          IF codigomulti IS NULL THEN
+
+            VBOERROR := TRUE;
+
+            PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                               IVAMENSAJENVL1     => 'Validando codigo multiusuario',
+                                                               IVADETALLE         => 'El codigo multiusuario no puede ser vacio');
+
+          END IF;
+
+          VOLUMEN := TO_NUMBER(PROBTDATOCSV(2,
+                                            sbSeparador,
+                                            pkg_cargaArchivo.vtyLine(nuIdx).valinea));
+
+          IF VOLUMEN IS NULL THEN
+
+            VBOERROR := TRUE;
+
+            PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                               IVAMENSAJENVL1     => 'Validando volumen',
+                                                               IVADETALLE         => 'El volumen no puede ser vacio');
+
+          END IF;
+
+          DENSIDAD1 := TO_NUMBER(PROBTDATOCSV(3,
+                                              sbSeparador,
+                                              pkg_cargaArchivo.vtyLine(nuIdx).valinea));
+
+          IF DENSIDAD1 IS NULL THEN
+
+            VBOERROR := TRUE;
+
+            PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                               IVAMENSAJENVL1     => 'Validando densidad',
+                                                               IVADETALLE         => 'La densidad no puede ser vacia');
+
+          END IF;
+
+          NUIDEX1 := NUIDEX1 + 1;
+          CONTINUE;
+        ELSIF (NUIDEX1 = 3) THEN
+          -- Continua con el proceso debido a que es el encabezado del las polizas
+
+          NUIDEX1 := NUIDEX1 + 1;
+          CONTINUE;
+
+        ELSE
+
+          TIPO_GESTION := TO_NUMBER(PROBTDATOCSV(1,
+                                                 SBSEPARADOR,
+                                                 PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA));
+          IF TIPO_GESTION IS NOT NULL THEN
+
+            IF TIPO_GESTION <> 1 AND TIPO_GESTION <> 2 THEN
+
+              VBOERROR := TRUE;
+
+              PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                                 IVAMENSAJENVL1     => 'Validando tipo de gestion',
+                                                                 IVADETALLE         => 'El tipo de gestion debe ser 1-adicionar, 2-eliminar, vacio actualizar');
+
+            END IF;
+
+          END IF;
+
+          POLIZA := TO_NUMBER(PROBTDATOCSV(2,
+                                           SBSEPARADOR,
+                                           PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA));
+
+          IF POLIZA IS NOT NULL THEN
+
+            OPEN CUIDPRODUCTO(POLIZA);
+            FETCH CUIDPRODUCTO
+              INTO PRODUCTO;
+            CLOSE CUIDPRODUCTO;
+
+            NUEXISTE := NULL;
+
+            OPEN CUVALIDACAMULTIPRO(PRODUCTO);
+            FETCH CUVALIDACAMULTIPRO
+              INTO NUEXISTE;
+            CLOSE CUVALIDACAMULTIPRO;
+
+            IF NUEXISTE <> CODIGOMULTI THEN
+
+              VBOERROR                                  := TRUE;
+              PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := POLIZA;
+              PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                                 IVAMENSAJENVL1     => 'Validando poliza',
+                                                                 IVADETALLE         => 'Ya esta asociada a un multiusuario|Codigo multiusuario:' ||
+                                                                                       NUEXISTE);
+
+            END IF;
+
+            PORCENTAJE := TO_NUMBER(REPLACE(REPLACE((PROBTDATOCSV(3,
+                                                                  SBSEPARADOR,
+                                                                  PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA)),
+                                                    CHR(10),
+                                                    ''),
+                                            CHR(13),
+                                            ''));
+
+            PORCTOTAL := PORCTOTAL + PORCENTAJE;
+
+          ELSE
+
+            PKG_CARGAARCHIVO.PRC_LOG(INUIDARCHIVO => INUIDARCHIVO,
+                                     INULINEA     => INULINEA,
+                                     IVALINEA     => IVALINEA,
+                                     IVAMENSAJE   => 'ERROR - POLIZA' ||
+                                                     POLIZA,
+                                     IVATRAZA     => 'ERROR - LA POLIZA' ||
+                                                     POLIZA ||
+                                                     ', NO EXISTE, LIENA ARCHIVO' ||
+                                                     NUIDEX1);
+
+          END IF;
+        END IF;
+      END LOOP;
+
+      IF PORCTOTAL < 0.99 OR PORCTOTAL > 1.01 THEN
+        VBOERROR := TRUE;
+
+        PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := NULL;
+        PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                           IVAMENSAJENVL1     => 'Validando porcentaje total',
+                                                           IVADETALLE         => 'La suma de porcentajes debe ser 1,0 +/- 0,01|Porcentaje archivo:' ||
+                                                                                 PORCTOTAL);
+
+      END IF;
+
+    END IF;
+
+    ------------------------------------------------------------------------------------------------------------------------
+    IF PKG_CARGAARCHIVO.VTYLINE.FIRST IS NOT NULL AND VBOERROR = FALSE THEN
+
+      FOR NUIDX IN PKG_CARGAARCHIVO.VTYLINE.FIRST .. PKG_CARGAARCHIVO.VTYLINE.LAST LOOP
+
+        PKG_ESTRUCTURA_MENSAJES_LOG.INULINEA     := NUIDX;
+        PKG_ESTRUCTURA_MENSAJES_LOG.IVALINEA     := PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA;
+        PKG_ESTRUCTURA_MENSAJES_LOG.INUIDARCHIVO := INUIDARCHIVO;
+
+        IF (NUIDEX = 1) THEN
+
+          -- Continua con el proceso debido a que es el encabezado del archivo
+
+          NUIDEX := NUIDEX + 1;
+          CONTINUE;
+
+        ELSIF (NUIDEX = 2) THEN
+
+          --se toman los datos del multiusuario
+
+          CODIGOMULTI := PROBTDATOCSV(1,
+                                      SBSEPARADOR,
+                                      PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA);
+
+          VOLUMEN := TO_NUMBER(PROBTDATOCSV(2,
+                                            sbSeparador,
+                                            pkg_cargaArchivo.vtyLine(nuIdx).valinea));
+
+          DENSIDAD1 := TO_NUMBER(PROBTDATOCSV(3,
+                                              sbSeparador,
+                                              pkg_cargaArchivo.vtyLine(nuIdx).valinea));
+
+          UPDATE camultiusuarios
+             SET aforo    = volumen,
+                 densidad = densidad1
+           WHERE idmultiusuario = CODIGOMULTI;
+
+          IF SQL%ROWCOUNT > 0 THEN
+
+            PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.nuInformativo,
+                                                               IVAMENSAJENVL1     => 'Volumen y densidad actualizado',
+                                                               IVADETALLE         => 'Volumen:' ||
+                                                                                     VOLUMEN ||
+                                                                                     '|Densidad:' ||
+                                                                                     DENSIDAD1 ||
+                                                                                     '|Multiusuario:' ||
+                                                                                     CODIGOMULTI);
+
+          END IF;
+
+          NUIDEX := NUIDEX + 1;
+          CONTINUE;
+        ELSIF (NUIDEX = 3) THEN
+          -- Continua con el proceso debido a que es el encabezado del las polizas
+
+          NUIDEX := NUIDEX + 1;
+          CONTINUE;
+
+        ELSE
+
+          TIPO_GESTION := TO_NUMBER(PROBTDATOCSV(1,
+                                                 SBSEPARADOR,
+                                                 PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA));
+          POLIZA       := TO_NUMBER(PROBTDATOCSV(2,
+                                                 SBSEPARADOR,
+                                                 PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA));
+          PORCENTAJE   := TO_NUMBER(REPLACE(REPLACE((PROBTDATOCSV(3,
+                                                                  SBSEPARADOR,
+                                                                  PKG_CARGAARCHIVO.VTYLINE(NUIDX).VALINEA)),
+                                                    CHR(10),
+                                                    ''),
+                                            CHR(13),
+                                            ''));
+
+          OPEN CUIDPRODUCTO(POLIZA);
+          FETCH CUIDPRODUCTO
+            INTO PRODUCTO;
+          CLOSE CUIDPRODUCTO;
+
+          PORCTOTAL := PORCTOTAL + PORCENTAJE;
+
+          -- PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := POLIZA;
+
+          OPEN CUVALIDACAMULTIPRO(PRODUCTO);
+          FETCH CUVALIDACAMULTIPRO
+            INTO NUEXISTE;
+          CLOSE CUVALIDACAMULTIPRO;
+
+          IF tipo_gestion IS NULL THEN
+
+            VRGCAME.IDMULTIPROD := CODIGOMULTI;
+            VRGCAME.IDPRODUCTO  := PRODUCTO;
+            VRGCAME.PORCENTAJE  := PORCENTAJE;
+
+            UPDATE CAMULTIPROD
+               SET PORCENTAJE = VRGCAME.PORCENTAJE
+             WHERE idproducto = VRGCAME.IDPRODUCTO;
+
+            IF SQL%ROWCOUNT > 0 THEN
+              PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := poliza;
+              PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.nuInformativo,
+                                                                 IVAMENSAJENVL1     => 'Porcentaje participacion actualizado',
+                                                                 IVADETALLE         => 'Se actualizo porcentaje|Porcentaje:' ||
+                                                                                       PORCENTAJE);
+
+            END IF;
+
+            NUIDEX := NUIDEX + 1;
+            CONTINUE;
+
+          END IF;
+
+          IF TIPO_GESTION = 1 THEN
+
+            OPEN CUIDPRODUCTO(POLIZA);
+            FETCH CUIDPRODUCTO
+              INTO PRODUCTO;
+            CLOSE CUIDPRODUCTO;
+
+            NUEXISTE := NULL;
+
+            OPEN CUVALIDACAMULTIPRO(PRODUCTO);
+            FETCH CUVALIDACAMULTIPRO
+              INTO NUEXISTE;
+            CLOSE CUVALIDACAMULTIPRO;
+
+            IF NUEXISTE = CODIGOMULTI THEN
+
+              PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := POLIZA;
+              PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.NUBLOQUEANTENEGOCIO,
+                                                                 IVAMENSAJENVL1     => 'Validando poliza',
+                                                                 IVADETALLE         => 'Ya esta asociada al multiusuario|Codigo multiusuario:' ||
+                                                                                       NUEXISTE);
+
+            ELSE
+
+              BEGIN
+
+                VRGCAME.IDMULTIPROD    := SEQ_CAIDMULTIPROD.NEXTVAL;
+                VRGCAME.IDMULTIUSUARIO := CODIGOMULTI;
+                VRGCAME.IDPRODUCTO     := PRODUCTO;
+                VRGCAME.PORCENTAJE     := PORCENTAJE;
+                VRGCAME.ULTIMO_CONSUMO := -1;
+
+                INSERT INTO CAMULTIPROD
+                  (IDMULTIPROD,
+                   IDMULTIUSUARIO,
+                   IDPRODUCTO,
+                   PORCENTAJE,
+                   ULTIMO_CONSUMO)
+                VALUES
+                  (VRGCAME.IDMULTIPROD,
+                   VRGCAME.IDMULTIUSUARIO,
+                   VRGCAME.IDPRODUCTO,
+                   VRGCAME.PORCENTAJE,
+                   VRGCAME.ULTIMO_CONSUMO);
+
+                IF SQL%ROWCOUNT > 0 THEN
+                  PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := POLIZA;
+                  PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.nuInformativo,
+                                                                     IVAMENSAJENVL1     => 'Adicionando a multiusuario',
+                                                                     IVADETALLE         => 'Se adiciono la poliza|multiusuario:' ||
+                                                                                           CODIGOMULTI);
+
+                END IF;
+
+                UPDATE caproductos
+                   SET idmultiusuario = VRGCAME.IDMULTIUSUARIO
+                 WHERE idproducto = VRGCAME.IDPRODUCTO;
+
+                NUIDEX := NUIDEX + 1;
+                CONTINUE;
+
+              EXCEPTION
+                WHEN OTHERS THEN
+                  --<<
+                  -- Inserto en log
+                  -->>
+                  ROLLBACK;
+                  PKG_CARGAARCHIVO.PRC_LOG(INUIDARCHIVO => INUIDARCHIVO,
+                                           INULINEA     => NUIDX,
+                                           IVALINEA     => 'Numero de Linea :' ||
+                                                           NUIDX,
+                                           IVAMENSAJE   => 'ERROR  : PRC_CREAMULTIUSER.Crear_Camultiusuarios : no puede ser creado.',
+                                           IVATRAZA     => 'PRC_CREAMULTIUSER.Crear_Camultiusuarios : no puede ser creado.' || ' ' ||
+                                                           SQLERRM || '-' ||
+                                                           DBMS_UTILITY.FORMAT_ERROR_BACKTRACE);
+                  VBOERROR := TRUE;
+              END;
+            END IF;
+          END IF;
+
+          IF TIPO_GESTION = 2 THEN
+
+            BEGIN
+
+              VRGCAME.IDPRODUCTO := PRODUCTO;
+
+              DELETE FROM CAMULTIPROD
+               WHERE IDPRODUCTO = VRGCAME.IDPRODUCTO;
+              IF SQL%ROWCOUNT > 0 THEN
+                PKG_ESTRUCTURA_MENSAJES_LOG.NUPOLIZA_HOMO := POLIZA;
+                PKG_ESTRUCTURA_MENSAJES_LOG.PRC_ESTRUCTURA_MENSAJE(INUTIPOMENSAJENVL1 => PKG_ESTRUCTURA_MENSAJES_LOG.nuInformativo,
+                                                                   IVAMENSAJENVL1     => 'Eliminando de multiusuario',
+                                                                   IVADETALLE         => 'Se elimino la poliza|multiusuario:' ||
+                                                                                         CODIGOMULTI);
+
+              END IF;
+
+              UPDATE caproductos
+                 SET idmultiusuario = NULL
+               WHERE idproducto = VRGCAME.IDPRODUCTO;
+
+              PORCTOTAL := PORCTOTAL - PORCENTAJE;
+
+              NUIDEX := NUIDEX + 1;
+              CONTINUE;
+
+            EXCEPTION
+              WHEN OTHERS THEN
+                --<<
+                -- Inserto en log
+                -->>
+                ROLLBACK;
+                PKG_CARGAARCHIVO.PRC_LOG(INUIDARCHIVO => INUIDARCHIVO,
+                                         INULINEA     => NUIDX,
+                                         IVALINEA     => 'Numero de Linea :' ||
+                                                         NUIDX,
+                                         IVAMENSAJE   => 'ERROR  : PRC_CREAMULTIUSER.Crear_Camultiusuarios : no puede ser creado.',
+                                         IVATRAZA     => 'PRC_CREAMULTIUSER.Crear_Camultiusuarios : no puede ser creado.' || ' ' ||
+                                                         SQLERRM || '-' ||
+                                                         DBMS_UTILITY.FORMAT_ERROR_BACKTRACE);
+                VBOERROR := TRUE;
+            END;
+
+          END IF;
+
+          -- END IF;
+
+        END IF;
+      END LOOP;
+
+    END IF;
+
+    IF VBOERROR = FALSE THEN
+
+      COMMIT;
+
+    ELSE
+
+      ROLLBACK;
+
+    END IF;
+
+  EXCEPTION
+
+    WHEN OTHERS THEN
+      ROLLBACK;
+      PKG_CARGAARCHIVO.PRC_LOG(INUIDARCHIVO => INUIDARCHIVO,
+                               INULINEA     => INULINEA,
+                               IVALINEA     => IVALINEA,
+                               IVAMENSAJE   => 'PRC_CREAMULTIUSER: ERROR INESPERADO - ' ||
+                                               SQLERRM || '-' ||
+                                               DBMS_UTILITY.FORMAT_ERROR_BACKTRACE ||
+                                               ', LIENA ARCHIVO' || NUIDEX,
+                               IVATRAZA     => SQLERRM || '-' ||
+                                               DBMS_UTILITY.FORMAT_ERROR_BACKTRACE);
+
+      PKG_SGERRORLOG.PRC_SGREGERROR(VAMODULO        => 'INT',
+                                    VAMETODO        => 'PRC_CREAMULTIUSER',
+                                    VAOBSERVACION   => 'ERROR INESPERADO - ' ||
+                                                       SQLERRM || '-' ||
+                                                       DBMS_UTILITY.FORMAT_ERROR_BACKTRACE ||
+                                                       ', LIENA ARCHIVO' ||
+                                                       NUIDEX,
+                                    NUCODIGOMENSAJE => 1,
+                                    VAERROR         => SQLERRM,
+                                    VABACKTRACE     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE);
+
+  END PRC_ACTUAMULTIUSER;
+
+  FUNCTION FNU_GETIDCONTRATO(INUIDCONTRATO    IN CACONTRATO.IDCONTRATO%TYPE,
+                             INUCONTRATO_HOMO IN CACONTRATO.CONTRATO_HOMO%TYPE DEFAULT NULL,
+                             INUFAFATUCOJUN   IN FAFATUCONJUN.IDFAFATUCONJUN%TYPE DEFAULT NULL)
+    RETURN NUMBER IS
+    /************************************************************************************************
+     Copyright (c) 2021 Arquitecsoft S.A.S.
+
+     Nombre       : fnu_getidcontrato
+     Descripcion  : esta funcion valida si existe el contrato en el arqbs a partir del idcontrato o idcontrato homo
+                    o idcontrato y fc o contrato_homo y fc y retorna el idcontrato de cacontrato
+     Autor        : CarlosGutierrez
+     Fecha        : 09/12/2021
+     T2C          :
+
+     Parametros de Entrada
+
+     Parametros de Salida
+
+     Historial de Modificaciones
+     -----------------------------------------------------------------------------------------------
+     Fecha         Autor      T2C        Descripcion
+     =====         =====      ======     ===========================================================
+    09/12/2021    CarlosGutierrez       Creacion de funcion.
+     ***********************************************************************************************/
+
+    V_CONTRATO CACONTRATO.IDCONTRATO%TYPE := 0;
+    RETORNO    NUMBER := -1;
+
+    CURSOR CUCONTRATO1(NUIDCONTRATO CACONTRATO.IDCONTRATO%TYPE) IS
+      SELECT C.IDCONTRATO
+        FROM CACONTRATO C, CAPRODUCTOS P
+       WHERE P.IDCONTRATO = C.IDCONTRATO
+         AND C.IDCONTRATO = NUIDCONTRATO;
+
+    CURSOR CUCONTRATO2(NUCONTRATO_HOMO CACONTRATO.CONTRATO_HOMO%TYPE) IS
+      SELECT C.IDCONTRATO
+        FROM CACONTRATO C, CAPRODUCTOS P, FAPRODCOJUN FPC
+       WHERE P.IDCONTRATO = C.IDCONTRATO
+         AND C.CONTRATO_HOMO = NUCONTRATO_HOMO;
+
+    CURSOR CUCONTRATO3(NUIDCONTRATO CACONTRATO.IDCONTRATO%TYPE) IS
+      SELECT C.IDCONTRATO
+        FROM CACONTRATO C, CAPRODUCTOS P, FAPRODCOJUN FPC
+       WHERE P.IDCONTRATO = C.IDCONTRATO
+         AND FPC.IDPRODUCTO = P.IDPRODUCTO
+         AND FPC.FACTURACONJUN = INUFAFATUCOJUN
+         AND C.CONTRATO_HOMO = NUIDCONTRATO;
+
+    CURSOR CUCONTRATO4(NUCONTRATO_HOMO CACONTRATO.CONTRATO_HOMO%TYPE,
+                       NUFAFATUCOJUN   FAFATUCONJUN.IDFAFATUCONJUN%TYPE) IS
+      SELECT C.IDCONTRATO
+        FROM CACONTRATO C, CAPRODUCTOS P, FAPRODCOJUN FPC
+       WHERE P.IDCONTRATO = C.IDCONTRATO
+         AND FPC.IDPRODUCTO = P.IDPRODUCTO
+         AND FPC.FACTURACONJUN = NUFAFATUCOJUN
+         AND C.CONTRATO_HOMO = NUCONTRATO_HOMO;
+
+  BEGIN
+
+    IF INUIDCONTRATO IS NOT NULL AND INUCONTRATO_HOMO IS NULL AND
+       INUFAFATUCOJUN IS NULL THEN
+      OPEN CUCONTRATO1(INUIDCONTRATO);
+      FETCH CUCONTRATO1
+        INTO V_CONTRATO;
+      CLOSE CUCONTRATO1;
+    END IF;
+
+    IF INUIDCONTRATO IS NULL AND INUCONTRATO_HOMO IS NOT NULL AND
+       INUFAFATUCOJUN IS NULL THEN
+      OPEN CUCONTRATO2(INUCONTRATO_HOMO);
+      FETCH CUCONTRATO2
+        INTO V_CONTRATO;
+      CLOSE CUCONTRATO2;
+    END IF;
+
+    IF INUIDCONTRATO IS NOT NULL AND INUCONTRATO_HOMO IS NULL AND
+       INUFAFATUCOJUN IS NOT NULL THEN
+      OPEN CUCONTRATO3(INUIDCONTRATO);
+      FETCH CUCONTRATO3
+        INTO V_CONTRATO;
+      CLOSE CUCONTRATO3;
+    END IF;
+
+    IF INUIDCONTRATO IS NULL AND INUCONTRATO_HOMO IS NOT NULL AND
+       INUFAFATUCOJUN IS NOT NULL THEN
+      OPEN CUCONTRATO4(INUCONTRATO_HOMO, INUFAFATUCOJUN);
+      FETCH CUCONTRATO4
+        INTO V_CONTRATO;
+      CLOSE CUCONTRATO4;
+    END IF;
+
+    IF (V_CONTRATO = 0) THEN
+
+      RETURN RETORNO;
+
+    ELSE
+
+      RETURN V_CONTRATO;
+
+    END IF;
+
+  EXCEPTION
+
+    WHEN OTHERS THEN
+      PKG_SGERRORLOG.PRC_SGREGERROR(VAMODULO        => 'FA',
+                                    VAMETODO        => 'pkg_actuadatoscatastro.fnu_getidcontrato',
+                                    VAOBSERVACION   => 'Error en utileria pkg_actuadatoscatastro.fnu_getidcontrato',
+                                    NUCODIGOMENSAJE => 1,
+                                    VAERROR         => SQLERRM,
+                                    VABACKTRACE     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE);
+      RETURN RETORNO;
+
+  END FNU_GETIDCONTRATO;
+
+  PROCEDURE PRC_ACTUSOXESTRXUNIDHABDES(INUCONTRATO  IN CACONTRATO.IDCONTRATO%TYPE,
+                                        INUIDPRODUCTO IN CAPRODUCTOS.IDPRODUCTO%TYPE,
+                                        INUIDUSO     IN CAUSO.IDUSO%TYPE,
+                                        INUESTRATO   IN CAESTRATO.IDESTRATO%TYPE,
+                                        INUUNIDADHAB IN CAUNIDADHABITA.CANTUNIDAHABITA%TYPE,
+                                        INUUNIDADDES IN CAUNIDADHABITA.CANTUNIDADESOCU%TYPE,
+                                        OVAMENSAJE   OUT VARCHAR2,
+                                        ONUERRO      OUT NUMBER) IS
+    /*************************************************************** ********************************
+    Copyright (c) 2021 Arquitecsoft S.A.S.
+
+    Nombre       : prc_actusoxestrxunidhabdes
+    Descripcion  : esta funcion valida si el uso y estrato son iguales o actualiza si son diferentes
+                   a los cargados en el archivo
+    Autor        : CarlosGutierrez
+    Fecha        : 09/12/2021
+    T2C          :
+
+    Parametros de Entrada
+
+    Parametros de Salida
+
+    Historial de Modificaciones
+    -----------------------------------------------------------------------------------------------
+    Fecha         Autor      T2C        Descripcion
+    =====         =====      ======     ===========================================================
+    09/12/2021    CarlosGutierrez       Creacion de paquete.
+
+    ***********************************************************************************************/
+
+    V_ESTRATO        CAESTRATO.IDESTRATO%TYPE := 0;
+    V_IDUSO          CAUSO. IDUSO%TYPE := 0;
+    V_DESCUSO        CAUSO.DESCUSO%TYPE;
+    NUIDPRODUCTO     CAPRODUCTOS.IDPRODUCTO%TYPE := INUIDPRODUCTO;
+    NUIDDIRECCIONSEC CADIRECCION.IDDIRECCION%TYPE := 0;
+    NUIDDIRECCION    CADIRECCION.IDDIRECCION%TYPE;
+    VADESCUSO        CAUSO.DESCUSO%TYPE := NULL;
+    CONT             NUMBER := 1;
+    V_NUIDPUNTOMEDI  MEPUNTOMEDI.IDPUNTOMEDI%TYPE := 0;
+
+    CURSOR CUUNIDADES(INUPRODUCTO CAPRODUCTOS.IDPRODUCTO%TYPE) IS
+      SELECT UH.IDUSO,
+             UH.IDESTRATO,
+             UH.CANTUNIDAHABITA,
+             UH.CANTUNIDADESOCU,
+             UH.IDDIRECCION,
+             UH.IDCAUNIDADHABITA IDCAUNIDADHABITA
+        FROM CAUNIDADHABITA UH, CADIRECCION CD
+       WHERE UH.IDDIRECCION = CD.IDDIRECCION
+         AND NVL(UH.IDENTDIREC, UH.IDDIRECCION) = CD.IDENTDIREC
+         AND CD.IDPREDIO =
+             PKG_MDCACONTRATO.FNUGETIDPREDIO(INUIDCONTRATO => PKG_MDCAPRODUCTOS.FNUGETIDCONTRATO(INUPRODUCTO))
+      --AND uh.iduso=inuuso
+       ORDER BY UH.IDUSO DESC;
+
+    CURSOR CUVALIDAUNISEC(INUPRODUCTO CAPRODUCTOS.IDPRODUCTO%TYPE) IS
+      SELECT UH.IDDIRECCION
+        FROM CAUNIDADHABITA UH, CADIRECCION CD
+       WHERE UH.IDDIRECCION = CD.IDDIRECCION
+         AND NVL(UH.IDENTDIREC, UH.IDDIRECCION) = CD.IDENTDIREC
+         AND CD.IDPREDIO =
+             PKG_MDCACONTRATO.FNUGETIDPREDIO(INUIDCONTRATO => PKG_MDCAPRODUCTOS.FNUGETIDCONTRATO(INUPRODUCTO))
+       GROUP BY UH.IDDIRECCION
+      HAVING COUNT(UH.IDCAUNIDADHABITA) > 1;
+
+    -->>
+    -- 10/10/2022 FabricaSoftware/NicolasViana 
+    -- Se envia el codigo del producto, por lo que el cursor ya no es necesario
+    -->>
+    /*CURSOR CUIDPRODUCTOPE IS
+      SELECT P.IDPRODUCTO
+        FROM CACONTRATO C, CAPRODUCTOS P
+       WHERE C.IDCONTRATO = INUCONTRATO
+         AND C.IDCONTRATO = P.IDCONTRATO;*/
+
+    CURSOR CUVALIDAUSOESTRATO IS
+      SELECT CU.DESCUSO
+        FROM CAESTRATO CE, CAUSO CU
+       WHERE CU.IDUSO = CE.IDUSO
+         AND CE.IDUSO = INUIDUSO
+         AND CE.IDESTRATO = INUESTRATO;
+
+    CURSOR CUUSOESTRATO IS
+      SELECT CP.IDUSO,
+             CP.IDESTRATO,
+             PKG_MDCAUSO.FVAGETDESCUSO(CP.IDUSO) DESCUSO
+        FROM CAPRODUCTOS CP
+       WHERE CP.IDCONTRATO = INUCONTRATO
+         AND CP.IDSERVICIO IN (SELECT (TRIM(REGEXP_SUBSTR((pkg_mdgeparametro.fVAGetPARAVAVA('SERVICIOS_ACTUALIZA_CATA')), '[^,]+', 1, LEVEL))) AS tramite FROM DUAL
+      		CONNECT BY LEVEL <= LENGTH(REGEXP_REPLACE((pkg_mdgeparametro.fVAGetPARAVAVA('SERVICIOS_ACTUALIZA_CATA')), '[^,]+')) + 1);
+
+    CURSOR CUVALIDAMEPUNTOMEDI IS
+      SELECT CPM.IDPUNTOMEDI
+        FROM CACONTRATO C, CAPRODUCTOS P, CAPRODUCMEDI CPM
+       WHERE P.IDCONTRATO = C.IDCONTRATO
+         AND CPM.IDPRODUCTO = P.IDPRODUCTO
+         AND C.IDCONTRATO = INUCONTRATO;
+
+  BEGIN
+
+    --<<
+    -- Se evalua si requiere homologacion (CELSIA)
+    -- 10/10/2022 FabricaSoftware/NicolasViana 
+    -- Se envia el codigo del producto, por lo que el cursor ya no es necesario
+    -->>
+    /*OPEN CUIDPRODUCTOPE;
+    FETCH CUIDPRODUCTOPE
+      INTO NUIDPRODUCTO;
+    CLOSE CUIDPRODUCTOPE;*/
+
+    OPEN CUVALIDAUSOESTRATO;
+    FETCH CUVALIDAUSOESTRATO
+      INTO VADESCUSO;
+    CLOSE CUVALIDAUSOESTRATO;
+
+    OPEN CUUSOESTRATO;
+    FETCH CUUSOESTRATO
+      INTO V_IDUSO, V_ESTRATO, V_DESCUSO;
+    CLOSE CUUSOESTRATO;
+
+    OPEN CUVALIDAUNISEC(NUIDPRODUCTO);
+    FETCH CUVALIDAUNISEC
+      INTO NUIDDIRECCIONSEC;
+    CLOSE CUVALIDAUNISEC;
+
+    OPEN CUVALIDAMEPUNTOMEDI;
+    FETCH CUVALIDAMEPUNTOMEDI
+      INTO V_NUIDPUNTOMEDI;
+    CLOSE CUVALIDAMEPUNTOMEDI;
+
+    IF NUIDDIRECCIONSEC = 0 THEN
+
+      IF VADESCUSO IS NULL THEN
+        ONUERRO    := 0;
+        OVAMENSAJE := 'No se encontro relacion de uso o estrato';
+
+      ELSE
+
+        IF INUIDUSO = 1 OR INUIDUSO = 2 AND V_NUIDPUNTOMEDI <> 0 THEN
+
+          UPDATE CAPRODUCMEDI
+             SET ESTADO = 'N'
+           WHERE IDPRODUCTO = NUIDPRODUCTO;
+
+          /* UPDATE MEPUNTOMEDI
+            SET IDTIPAFORO = 4
+          WHERE IDPUNTOMEDI = V_NUIDPUNTOMEDI;*/
+
+        END IF;
+
+        IF INUIDUSO = 3 AND V_NUIDPUNTOMEDI <> 0 THEN
+
+          UPDATE CAPRODUCMEDI
+             SET ESTADO = 'S'
+           WHERE IDPRODUCTO = NUIDPRODUCTO;
+
+          /* UPDATE MEPUNTOMEDI
+            SET IDTIPAFORO = 4
+          WHERE IDPUNTOMEDI = V_NUIDPUNTOMEDI;*/
+
+        END IF;
+
+        -->>
+        -- 10/10/2022 FabricaSoftware/NicolasViana 
+        -- Se envia el codigo del producto
+        -->>
+        UPDATE  CAPRODUCTOS
+        SET     IDESTRATO     =   INUESTRATO,
+                IDUSO         =   INUIDUSO
+        WHERE   IDCONTRATO    =   INUCONTRATO
+        AND     IDPRODUCTO    =   NUIDPRODUCTO;
+
+        CONT := 1;
+        FOR RGCUUNIDADES IN CUUNIDADES(NUIDPRODUCTO) LOOP
+
+          IF CONT = 1 THEN
+
+            UPDATE CAUNIDADHABITA
+               SET IDESTRATO       = INUESTRATO,
+                   IDUSO           = INUIDUSO,
+                   CANTUNIDAHABITA = INUUNIDADHAB,
+                   CANTUNIDADESOCU = INUUNIDADDES
+             WHERE IDCAUNIDADHABITA = RGCUUNIDADES.IDCAUNIDADHABITA;
+
+            PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDCAUNIDHABICAMB  := NULL;
+            PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDDIRECCION       := RGCUUNIDADES.IDDIRECCION;
+            PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDENTDIREC        := RGCUUNIDADES.IDDIRECCION;
+            PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDUSOANTERIOR     := V_IDUSO;
+            PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDESTRATOANTE     := V_ESTRATO;
+            PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.CANTUNIDHABIANTE  := RGCUUNIDADES.CANTUNIDAHABITA;
+            PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.CANTUNIDDESOANTE  := RGCUUNIDADES.CANTUNIDADESOCU;
+            PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDUSONUEVO        := INUIDUSO;
+            PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDESTRATONUEVO    := INUESTRATO;
+            PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.CANTUNIDHABINUEVO := INUUNIDADHAB;
+            PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.CANTUNIDDESONUEVO := INUUNIDADDES;
+            PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.FECHACAMBIO       := SYSDATE;
+            PKG_MDCAUNIDHABICAMB.INSERTAREGISTRO(IRCCAUNIDHABICAMB => PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB);
+
+            OVAMENSAJE := 'Se actualizo el uso y estrato primario|Uso ant:' ||
+                          V_IDUSO || '-' || LOWER(V_DESCUSO) ||
+                          '|Estrato ant:' || V_ESTRATO || '|Uso act:' ||
+                          INUIDUSO || '-' || LOWER(VADESCUSO) || V_ESTRATO ||
+                          '|Estrato act:' || INUESTRATO ||
+                          '|Cantidad UH ant:' ||
+                          RGCUUNIDADES.CANTUNIDAHABITA ||
+                          '|Cantidad UHD ant:' ||
+                          RGCUUNIDADES.CANTUNIDADESOCU ||
+                          '|Cantidad UH act:' || INUUNIDADHAB ||
+                          '|Cantidad UHD act:' || INUUNIDADDES;
+            ONUERRO    := -1;
+
+          END IF;
+
+          CONT := CONT + 1;
+
+        END LOOP;
+
+      END IF;
+
+    ELSE
+      ONUERRO    := 0;
+      OVAMENSAJE := 'El contrato tiene mas de 1 unidad habitacional';
+
+    END IF;
+
+  EXCEPTION
+    WHEN OTHERS THEN
+      PKG_SGERRORLOG.PRC_SGREGERROR(VAMODULO        => 'FA',
+                                    VAMETODO        => 'pkg_actuadatoscatastro.prc_actusoxestrxunidhabdes',
+                                    VAOBSERVACION   => 'Error en utileria pkg_actuadatoscatastro.prc_actusoxestrxunidhabdes',
+                                    NUCODIGOMENSAJE => 1,
+                                    VAERROR         => SQLERRM,
+                                    VABACKTRACE     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE);
+      ONUERRO    := 0;
+      OVAMENSAJE := 'Error validando el uso, estrato y unidades habitacionales principal';
+
+  END PRC_ACTUSOXESTRXUNIDHABDES;
+
+  PROCEDURE PRC_ACTUSOXESTRXUNIDHABDESSEC(INUCONTRATO     IN  CACONTRATO.IDCONTRATO%TYPE,
+                                          INUIDPRODUCTO   IN  CAPRODUCTOS.IDPRODUCTO%TYPE,
+                                          INUIDUSO        IN  CAUSO.IDUSO%TYPE,
+                                          INUESTRATO      IN CAESTRATO.IDESTRATO%TYPE,
+                                          INUUNIDADHAB    CAUNIDADHABITA.CANTUNIDAHABITA%TYPE,
+                                          INUUNIDADDES    CAUNIDADHABITA.CANTUNIDADESOCU%TYPE,
+                                          INUIDUSOSEC     IN CAUSO.IDUSO%TYPE,
+                                          INUESTRATOSEC   IN CAESTRATO.IDESTRATO%TYPE,
+                                          INUUNIDADHABSEC CAUNIDADHABITA.CANTUNIDAHABITA%TYPE,
+                                          INUUNIDADDESSEC CAUNIDADHABITA.CANTUNIDADESOCU%TYPE,
+                                          OVAMENSAJE      OUT VARCHAR2,
+                                          OVAMENSAJE2     OUT VARCHAR2,
+                                          OVAMENSAJE3     OUT VARCHAR2,
+                                          ONUERRO         OUT NUMBER) IS
+    /*************************************************************** ********************************
+    Copyright (c) 2021 Arquitecsoft S.A.S.
+
+    Nombre       : prc_actusoxestrxunidhabdes
+    Descripcion  : esta funcion valida si el uso y estrato son iguales o actualiza si son diferentes
+                   a los cargados en el archivo
+    Autor        : CarlosGutierrez
+    Fecha        : 09/12/2021
+    T2C          :
+
+    Parametros de Entrada
+
+    Parametros de Salida
+
+    Historial de Modificaciones
+    -----------------------------------------------------------------------------------------------
+    Fecha         Autor      T2C        Descripcion
+    =====         =====      ======     ===========================================================
+    09/12/2021    CarlosGutierrez       Creacion de paquete.
+
+    ***********************************************************************************************/
+
+    V_ESTRATO          CAESTRATO.IDESTRATO%TYPE := 0;
+    V_IDUSO            CAUSO. IDUSO%TYPE := 0;
+    V_DESCUSO          CAUSO.DESCUSO%TYPE;
+    NUIDPRODUCTO       CAPRODUCTOS.IDPRODUCTO%TYPE := INUIDPRODUCTO;
+    NUIDDIRECCIONSEC   CADIRECCION.IDDIRECCION%TYPE := 0;
+    NUIDDIRECCION      CADIRECCION.IDDIRECCION%TYPE := 0;
+    VADESCUSO          CAUSO.DESCUSO%TYPE := NULL;
+    VADESCUSOSEC       CAUSO.DESCUSO%TYPE := NULL;
+    CONT               NUMBER := 1;
+    V_NUIDPUNTOMEDI    MEPUNTOMEDI.IDPUNTOMEDI%TYPE := 0;
+    NUIDCAUNIDADHABITA CAUNIDADHABITA.IDCAUNIDADHABITA%TYPE := 0;
+
+    CURSOR CUUNIDADES(INUPRODUCTO CAPRODUCTOS.IDPRODUCTO%TYPE) IS
+      SELECT UH.IDUSO,
+             UH.IDESTRATO,
+             UH.CANTUNIDAHABITA,
+             UH.CANTUNIDADESOCU,
+             UH.IDDIRECCION,
+             UH.IDCAUNIDADHABITA IDCAUNIDADHABITA
+        FROM CAUNIDADHABITA UH, CADIRECCION CD
+       WHERE UH.IDDIRECCION = CD.IDDIRECCION
+         AND NVL(UH.IDENTDIREC, UH.IDDIRECCION) = CD.IDENTDIREC
+         AND CD.IDPREDIO =
+             PKG_MDCACONTRATO.FNUGETIDPREDIO(INUIDCONTRATO => PKG_MDCAPRODUCTOS.FNUGETIDCONTRATO(INUPRODUCTO))
+      --AND uh.iduso=inuuso
+       ORDER BY UH.IDUSO DESC;
+
+    CURSOR CUVALIDAUNISEC(INUPRODUCTO CAPRODUCTOS.IDPRODUCTO%TYPE) IS
+      SELECT UH.IDDIRECCION
+        FROM CAUNIDADHABITA UH, CADIRECCION CD
+       WHERE UH.IDDIRECCION = CD.IDDIRECCION
+         AND NVL(UH.IDENTDIREC, UH.IDDIRECCION) = CD.IDENTDIREC
+         AND CD.IDPREDIO =
+             PKG_MDCACONTRATO.FNUGETIDPREDIO(INUIDCONTRATO => PKG_MDCAPRODUCTOS.FNUGETIDCONTRATO(INUPRODUCTO))
+       GROUP BY UH.IDDIRECCION
+      HAVING COUNT(UH.IDCAUNIDADHABITA) > 1;
+
+    /*CURSOR CUIDPRODUCTOPE IS
+      SELECT P.IDPRODUCTO
+        FROM CACONTRATO C, CAPRODUCTOS P
+       WHERE C.IDCONTRATO = INUCONTRATO
+         AND C.IDCONTRATO = P.IDCONTRATO;*/
+
+    CURSOR CUVALIDAUSOESTRATO(USO     CAUSO.IDUSO%TYPE,
+                              ESTRATO CAESTRATO.IDESTRATO%TYPE) IS
+      SELECT CU.DESCUSO
+        FROM CAESTRATO CE, CAUSO CU
+       WHERE CU.IDUSO = CE.IDUSO
+         AND CE.IDUSO = USO
+         AND CE.IDESTRATO = ESTRATO;
+
+    CURSOR CUUSOESTRATO IS
+      SELECT CP.IDUSO,
+             CP.IDESTRATO,
+             PKG_MDCAUSO.FVAGETDESCUSO(CP.IDUSO) DESCUSO
+        FROM CAPRODUCTOS CP
+       WHERE CP.IDCONTRATO = INUCONTRATO
+         AND CP.IDSERVICIO =
+             PKG_MDGEPARAMETRO.FNUGETPARAVANU('COD_SER_ASEO');
+
+    CURSOR CUVALIDAMEPUNTOMEDI IS
+      SELECT CPM.IDPUNTOMEDI
+        FROM CACONTRATO C, CAPRODUCTOS P, CAPRODUCMEDI CPM
+       WHERE P.IDCONTRATO = C.IDCONTRATO
+         AND CPM.IDPRODUCTO = P.IDPRODUCTO
+         AND C.IDCONTRATO = INUCONTRATO;
+
+  BEGIN
+
+    --<<
+    -- Se evalua si requiere homologacion (CELSIA)
+    -- 10/10/2022 FabricaSoftware/NicolasViana 
+    -- Se envia el codigo del producto, por lo que el cursor ya no es necesario
+    -->>
+    /*OPEN CUIDPRODUCTOPE;
+    FETCH CUIDPRODUCTOPE
+      INTO NUIDPRODUCTO;
+    CLOSE CUIDPRODUCTOPE;*/
+
+    OPEN CUVALIDAUSOESTRATO(INUIDUSO, INUESTRATO);
+    FETCH CUVALIDAUSOESTRATO
+      INTO VADESCUSO;
+    CLOSE CUVALIDAUSOESTRATO;
+
+    OPEN CUVALIDAUSOESTRATO(INUIDUSOSEC, INUESTRATOSEC);
+    FETCH CUVALIDAUSOESTRATO
+      INTO VADESCUSOSEC;
+    CLOSE CUVALIDAUSOESTRATO;
+
+    OPEN CUUSOESTRATO;
+    FETCH CUUSOESTRATO
+      INTO V_IDUSO, V_ESTRATO, V_DESCUSO;
+    CLOSE CUUSOESTRATO;
+
+    OPEN CUVALIDAUNISEC(NUIDPRODUCTO);
+    FETCH CUVALIDAUNISEC
+      INTO NUIDDIRECCIONSEC;
+    CLOSE CUVALIDAUNISEC;
+
+    OPEN CUVALIDAMEPUNTOMEDI;
+    FETCH CUVALIDAMEPUNTOMEDI
+      INTO V_NUIDPUNTOMEDI;
+    CLOSE CUVALIDAMEPUNTOMEDI;
+
+    IF NUIDDIRECCIONSEC <> 0 THEN
+
+      IF VADESCUSO IS NULL THEN
+        ONUERRO    := 0;
+        OVAMENSAJE := 'No se encontro relacion de uso o estrato primario|Uso primario archivo:' ||
+                      INUIDUSO || '|Estrato primario archivo:' ||
+                      INUESTRATO;
+
+      ELSIF VADESCUSOSEC IS NULL THEN
+        ONUERRO     := 0;
+        OVAMENSAJE2 := 'No se encontro relacion de uso o estrato secundario|Uso secundario archivo:' ||
+                       INUIDUSOSEC || '|Estrato secundario archivo:' ||
+                       INUESTRATOSEC;
+
+      ELSE
+
+        IF INUIDUSO = 1 OR INUIDUSO = 2 AND V_NUIDPUNTOMEDI <> 0 THEN
+
+          UPDATE CAPRODUCMEDI
+             SET ESTADO = 'N'
+           WHERE IDPRODUCTO = NUIDPRODUCTO;
+
+          /* UPDATE MEPUNTOMEDI
+            SET IDTIPAFORO = 4
+          WHERE IDPUNTOMEDI = V_NUIDPUNTOMEDI;*/
+
+        END IF;
+
+        UPDATE CAPRODUCTOS
+           SET IDESTRATO = INUESTRATO,
+               IDUSO     = INUIDUSO
+         WHERE IDCONTRATO = INUCONTRATO;
+
+        FOR RGCUUNIDADES IN CUUNIDADES(NUIDPRODUCTO) LOOP
+
+          IF CONT = 1 THEN
+
+            UPDATE CAUNIDADHABITA
+               SET IDESTRATO       = INUESTRATO,
+                   IDUSO           = INUIDUSO,
+                   CANTUNIDAHABITA = INUUNIDADHAB,
+                   CANTUNIDADESOCU = INUUNIDADDES
+             WHERE IDCAUNIDADHABITA = RGCUUNIDADES.IDCAUNIDADHABITA;
+
+            PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDCAUNIDHABICAMB  := NULL;
+            PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDDIRECCION       := RGCUUNIDADES.IDDIRECCION;
+            PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDENTDIREC        := RGCUUNIDADES.IDDIRECCION;
+            PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDUSOANTERIOR     := V_IDUSO;
+            PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDESTRATOANTE     := V_ESTRATO;
+            PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.CANTUNIDHABIANTE  := RGCUUNIDADES.CANTUNIDAHABITA;
+            PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.CANTUNIDDESOANTE  := RGCUUNIDADES.CANTUNIDADESOCU;
+            PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDUSONUEVO        := INUIDUSO;
+            PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDESTRATONUEVO    := INUESTRATO;
+            PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.CANTUNIDHABINUEVO := INUUNIDADHAB;
+            PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.CANTUNIDDESONUEVO := INUUNIDADDES;
+            PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.FECHACAMBIO       := SYSDATE;
+            PKG_MDCAUNIDHABICAMB.INSERTAREGISTRO(IRCCAUNIDHABICAMB => PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB);
+
+            ONUERRO    := -1;
+            OVAMENSAJE := 'Se actualizo el uso y estrato primario|Uso ant:' ||
+                          V_IDUSO || '-' || LOWER(V_DESCUSO) ||
+                          '|Estrato ant:' || V_ESTRATO || '|Uso act:' ||
+                          INUIDUSO || '-' || LOWER(VADESCUSO) || V_ESTRATO ||
+                          '|Estrato act:' || INUESTRATO ||
+                          '|Cantidad UH ant:' ||
+                          RGCUUNIDADES.CANTUNIDAHABITA ||
+                          '|Cantidad UHD ant:' ||
+                          RGCUUNIDADES.CANTUNIDADESOCU ||
+                          '|Cantidad UH act:' || INUUNIDADHAB ||
+                          '|Cantidad UHD act:' || INUUNIDADDES;
+
+          ELSE
+
+            IF INUUNIDADHABSEC = 0 AND INUUNIDADDESSEC = 0 THEN
+              DELETE FROM CAUNIDADHABITA
+               WHERE IDCAUNIDADHABITA = RGCUUNIDADES.IDCAUNIDADHABITA;
+              ONUERRO     := -1;
+              OVAMENSAJE2 := 'Se elimino la segunda unidad habitacional';
+
+            ELSE
+
+              IF INUIDUSOSEC = 1 OR
+                 INUIDUSOSEC = 2 AND V_NUIDPUNTOMEDI <> 0 THEN
+
+                UPDATE CAPRODUCMEDI
+                   SET ESTADO = 'N'
+                 WHERE IDPRODUCTO = NUIDPRODUCTO;
+
+                /* UPDATE MEPUNTOMEDI
+                  SET IDTIPAFORO = 4
+                WHERE IDPUNTOMEDI = V_NUIDPUNTOMEDI;*/
+
+              END IF;
+
+              UPDATE CAUNIDADHABITA
+                 SET IDESTRATO       = INUESTRATOSEC,
+                     IDUSO           = INUIDUSOSEC,
+                     CANTUNIDAHABITA = INUUNIDADHABSEC,
+                     CANTUNIDADESOCU = INUUNIDADDESSEC
+               WHERE IDCAUNIDADHABITA = RGCUUNIDADES.IDCAUNIDADHABITA;
+
+              PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDCAUNIDHABICAMB  := NULL;
+              PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDDIRECCION       := RGCUUNIDADES.IDDIRECCION;
+              PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDENTDIREC        := RGCUUNIDADES.IDDIRECCION;
+              PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDUSOANTERIOR     := RGCUUNIDADES.IDUSO;
+              PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDESTRATOANTE     := RGCUUNIDADES.IDESTRATO;
+              PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.CANTUNIDHABIANTE  := RGCUUNIDADES.CANTUNIDAHABITA;
+              PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.CANTUNIDDESOANTE  := RGCUUNIDADES.CANTUNIDADESOCU;
+              PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDUSONUEVO        := INUIDUSOSEC;
+              PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDESTRATONUEVO    := INUESTRATOSEC;
+              PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.CANTUNIDHABINUEVO := INUUNIDADHABSEC;
+              PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.CANTUNIDDESONUEVO := INUUNIDADDESSEC;
+              PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.FECHACAMBIO       := SYSDATE;
+
+              PKG_MDCAUNIDHABICAMB.INSERTAREGISTRO(IRCCAUNIDHABICAMB => PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB);
+
+              ONUERRO     := -1;
+              OVAMENSAJE2 := 'Se actualizo el uso y estrato secundario|Uso ant:' ||
+                             RGCUUNIDADES.IDUSO || '|Estrato ant:' ||
+                             RGCUUNIDADES.IDESTRATO || '|Uso act:' ||
+                             INUIDUSOSEC || '-' || VADESCUSOSEC ||
+                             '|Estrato act:' || INUESTRATOSEC ||
+                             '|Cantidad UH ant:' ||
+                             RGCUUNIDADES.CANTUNIDAHABITA ||
+                             '|Cantidad UHD ant:' ||
+                             RGCUUNIDADES.CANTUNIDADESOCU ||
+                             '|Cantidad UH act:' || INUUNIDADHAB ||
+                             '|Cantidad UHD act:' || INUUNIDADDES;
+
+            END IF;
+          END IF;
+
+          CONT := CONT + 1;
+
+        END LOOP;
+
+      END IF;
+
+    ELSE
+
+      IF INUIDUSO = 1 OR INUIDUSO = 2 AND V_NUIDPUNTOMEDI <> 0 THEN
+
+        UPDATE CAPRODUCMEDI
+           SET ESTADO = 'N'
+         WHERE IDPRODUCTO = NUIDPRODUCTO;
+
+        /* UPDATE MEPUNTOMEDI
+          SET IDTIPAFORO = 4
+        WHERE IDPUNTOMEDI = V_NUIDPUNTOMEDI;*/
+
+      END IF;
+
+      -->>
+        -- 10/10/2022 FabricaSoftware/NicolasViana 
+        -- Se envia el codigo del producto
+        -->>
+        UPDATE  CAPRODUCTOS
+        SET     IDESTRATO     =   INUESTRATO,
+                IDUSO         =   INUIDUSO
+        WHERE   IDCONTRATO    =   INUCONTRATO
+        AND     IDPRODUCTO    =   NUIDPRODUCTO;
+
+      FOR RGCUUNIDADES IN CUUNIDADES(NUIDPRODUCTO) LOOP
+
+        IF CONT = 1 THEN
+
+          UPDATE CAUNIDADHABITA
+             SET IDESTRATO       = INUESTRATO,
+                 IDUSO           = INUIDUSO,
+                 CANTUNIDAHABITA = INUUNIDADHAB,
+                 CANTUNIDADESOCU = INUUNIDADDES
+           WHERE IDCAUNIDADHABITA = RGCUUNIDADES.IDCAUNIDADHABITA;
+
+          PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDCAUNIDHABICAMB  := NULL;
+          PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDDIRECCION       := RGCUUNIDADES.IDDIRECCION;
+          PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDENTDIREC        := RGCUUNIDADES.IDDIRECCION;
+          PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDUSOANTERIOR     := V_IDUSO;
+          PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDESTRATOANTE     := V_ESTRATO;
+          PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.CANTUNIDHABIANTE  := RGCUUNIDADES.CANTUNIDAHABITA;
+          PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.CANTUNIDDESOANTE  := RGCUUNIDADES.CANTUNIDADESOCU;
+          PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDUSONUEVO        := INUIDUSO;
+          PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.IDESTRATONUEVO    := INUESTRATO;
+          PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.CANTUNIDHABINUEVO := INUUNIDADHAB;
+          PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.CANTUNIDDESONUEVO := INUUNIDADDES;
+          PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB.FECHACAMBIO       := SYSDATE;
+          PKG_MDCAUNIDHABICAMB.INSERTAREGISTRO(IRCCAUNIDHABICAMB => PKG_MDCAUNIDHABICAMB.TYCAUNIDHABICAMB);
+
+          ONUERRO := -1;
+
+          OVAMENSAJE := 'Se actualizo el uso y estrato primario|Uso ant:' ||
+                        V_IDUSO || '-' || LOWER(V_DESCUSO) ||
+                        '|Estrato ant:' || V_ESTRATO || '|Uso act:' ||
+                        INUIDUSO || '-' || LOWER(VADESCUSO) || V_ESTRATO ||
+                        '|Estrato act:' || INUESTRATO ||
+                        '|Cantidad UH ant:' || RGCUUNIDADES.CANTUNIDAHABITA ||
+                        '|Cantidad UHD ant:' ||
+                        RGCUUNIDADES.CANTUNIDADESOCU || '|Cantidad UH act:' ||
+                        INUUNIDADHAB || '|Cantidad UHD act:' ||
+                        INUUNIDADDES;
+          /*OVAMENSAJE :='Se actualizo el uso y estrato primario|Uso ARQBS:' ||
+          V_IDUSO||'-'||UPPER(V_DESCUSO)||'|Estrato ARQBS:'|| V_ESTRATO
+          || '|Uso archivo:'||INUIDUSO||'-'||UPPER(vadescuso) || V_ESTRATO || '|Estrato archivo:' ||
+          iNUESTRATO||'|Cantidad UH ant:'||rgcuUnidades.Cantunidahabita||
+          '|Cantidad UHD ant:'||rgcuUnidades.Cantunidadesocu||'|Cantidad UH act:'||inuunidadhab||
+          '|Cantidad UHD act:'||inuunidaddes ;*/
+
+        END IF;
+
+        NUIDCAUNIDADHABITA := SEQ_CAIDUNIDADHAB.NEXTVAL;
+
+        INSERT INTO CAUNIDADHABITA
+          (IDCAUNIDADHABITA,
+           IDDIRECCION,
+           IDENTDIREC,
+           IDUSO,
+           IDESTRATO,
+           CANTUNIDAHABITA,
+           CANTUNIDADESOCU)
+        VALUES
+          (NUIDCAUNIDADHABITA,
+           RGCUUNIDADES.IDDIRECCION,
+           RGCUUNIDADES.IDDIRECCION,
+           INUIDUSOSEC,
+           INUESTRATOSEC,
+           INUUNIDADHABSEC,
+           INUUNIDADDESSEC);
+
+        IF (SQL%ROWCOUNT > 0) THEN
+          ONUERRO     := -1;
+          OVAMENSAJE2 := 'Se creo unidad habitacional secundaria|Uso:' ||
+                         INUIDUSOSEC || '|Estrato:' || INUESTRATOSEC ||
+                         '|Cantidad UH:' || INUUNIDADHABSEC ||
+                         '|Cantidad UHD:' || INUUNIDADDESSEC;
+
+        END IF;
+
+        CONT := CONT + 1;
+      END LOOP;
+
+    END IF;
+
+  EXCEPTION
+    WHEN OTHERS THEN
+      PKG_SGERRORLOG.PRC_SGREGERROR(VAMODULO        => 'FA',
+                                    VAMETODO        => 'pkg_actuadatoscatastro.prc_actusoxestrxunidhabdessec',
+                                    VAOBSERVACION   => 'Error en utileria pkg_actuadatoscatastro.prc_actusoxestrxunidhabdessec',
+                                    NUCODIGOMENSAJE => 1,
+                                    VAERROR         => SQLERRM,
+                                    VABACKTRACE     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE);
+      ONUERRO    := 0;
+      OVAMENSAJE := 'Error validando el uso, estrato y unidades habitacioneales principal';
+
+  END PRC_ACTUSOXESTRXUNIDHABDESSEC;
+
+  PROCEDURE PRC_ACTUALIZAESTATECNI(INUIDCONTRATO IN CACONTRATO.IDCONTRATO%TYPE,
+                                    INUIDPRODUCTO   CAPRODUCTOS.IDPRODUCTO%TYPE,
+                                    INUESTATECNI    CAESTATECNI.IDESTATECNI%TYPE,
+                                    OVAMENSAJE      OUT VARCHAR2,
+                                    ONUERROR        OUT NUMBER
+                                  )
+
+    /************************************************************************************************
+    Copyright (c) 2021 Arquitecsoft S.A.S.
+
+    Nombre       : prc_actualizaestatecni
+    Descripcion  : Esta funcion valida si el estado tecnico coincide o actualiza si son diferentes
+                  al cargado en el archivo
+    Autor        : CarlosGutierrez
+    Fecha        : 09/12/2021
+    T2C          :
+
+    Parametros de Entrada
+
+    Parametros de Salida
+
+    Historial de Modificaciones
+    -----------------------------------------------------------------------------------------------
+    Fecha         Autor                             T2C        Descripcion
+    =====         =====                             ======     ===========================================================
+    09/12/2021    CarlosGutierrez                              Creacion de paquete.
+    10/10/2022    FabricaSoftware/NicolasViana                 Agregar codigo del producto
+    ***********************************************************************************************/
+   IS
+
+    V_ESTATECNI CAESTATECNI.IDESTATECNI%TYPE := 0;
+    NUESTATECNI CAESTATECNI.IDESTATECNI%TYPE := 0; --Variable para almacenar el caproductos.idproducto
+
+    CURSOR CUVALIDAESTATECNI IS
+      SELECT IDESTATECNI FROM CAESTATECNI WHERE IDESTATECNI = INUESTATECNI;
+
+    -->>
+    -- 10/10/2022 FabricaSoftware/NicolasViana 
+    -- Se agrega el codigo del producto
+    -->>
+    CURSOR CUESTATECNICO IS
+      SELECT  P.IDESTATECNI
+      FROM    CACONTRATO C, CAPRODUCTOS P
+      WHERE   P.IDCONTRATO  = C.IDCONTRATO
+      AND     P.IDCONTRATO  = INUIDCONTRATO
+      AND     P.IDPRODUCTO  = INUIDPRODUCTO;
+
+  BEGIN
+
+    OPEN CUVALIDAESTATECNI;
+    FETCH CUVALIDAESTATECNI
+      INTO NUESTATECNI;
+    CLOSE CUVALIDAESTATECNI;
+
+    OPEN CUESTATECNICO;
+    FETCH CUESTATECNICO
+      INTO V_ESTATECNI;
+    CLOSE CUESTATECNICO;
+
+    IF (NUESTATECNI = 0) THEN
+
+      OVAMENSAJE := 'No existe el estado tecnico' || INUESTATECNI;
+
+      ONUERROR := 0;
+
+    END IF;
+
+    IF (NUESTATECNI <> 0) THEN
+
+      -->>
+      -- 10/10/2022 FabricaSoftware/NicolasViana 
+      -- Se agrega el codigo del producto
+      -->>
+      UPDATE    CAPRODUCTOS
+      SET       IDESTATECNI   = INUESTATECNI
+      WHERE     IDCONTRATO    = INUIDCONTRATO
+      AND       IDPRODUCTO    = INUIDPRODUCTO;
+
+      IF (SQL%ROWCOUNT > 0) THEN
+
+        OVAMENSAJE := 'Estado tecnico actualizado|Estado tecnico ARQBS:' ||
+                      V_ESTATECNI || '|Estado tecnico archivo:' ||
+                      INUESTATECNI;
+
+        ONUERROR := -1;
+
+      END IF;
+
+    END IF;
+
+  EXCEPTION
+
+    WHEN OTHERS THEN
+
+      PKG_SGERRORLOG.PRC_SGREGERROR(VAMODULO        => 'FA',
+                                    VAMETODO        => 'pkg_actuadatoscatastro.prc_actualizaestatecni',
+                                    VAOBSERVACION   => 'Error en utileria pkg_actuadatoscatastro.prc_actualizaestatecni',
+                                    NUCODIGOMENSAJE => 1,
+                                    VAERROR         => SQLERRM,
+                                    VABACKTRACE     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE);
+
+      ONUERROR   := -1;
+      OVAMENSAJE := 'Error validando el estado tecnico';
+
+  END PRC_ACTUALIZAESTATECNI;
+
+  PROCEDURE PRC_ACTUALIZACICLO(INUIDCONTRATO IN CACONTRATO.IDCONTRATO%TYPE,
+                                INUIDPRODUCTO   CAPRODUCTOS.IDPRODUCTO%TYPE,
+                                INUIDCICLO      FACICLO.IDCICLO%TYPE,
+                                OVAMENSAJE      OUT VARCHAR2,
+                                ONUERROR        OUT NUMBER
+                              )
+
+    /************************************************
+    ************************************************
+    Copyright (c) 2021 Arquitecsoft S.A.S.
+
+    Nombre       : prc_actualizaciclo
+    Descripcion  : Esta funcion valida si el estado tecnico coincide o actualiza si son diferentes
+                   al cargado en el archivo
+    Autor        : CarlosGutierrez
+    Fecha        : 09/12/2021
+    T2C          :
+
+    Parametros de Entrada
+
+    Parametros de Salida
+
+    Historial de Modificaciones
+    -----------------------------------------------------------------------------------------------
+    Fecha         Autor                             T2C         Descripcion
+    =====         =====                             ======      ===========================================================
+    09/12/2021    CarlosGutierrez                               Creacion de paquete.
+    04/03/2022    JohanCm                                       Se condiciona el proceso de actualizacion para que solo
+                                                                evalue la localidad del ciclo para los usuarios del servicio
+                                                                7 - Aseo
+    10/10/2022    FabricaSoftware/NicolasViana                  Agregar codigo del producto
+    ***********************************************************************************************/
+   IS
+
+    V_NUIDCICLO       FACICLO.IDCICLO%TYPE := 0;
+    INUIDCIUDAD       CACIUDAD.IDCIUDAD%TYPE;
+    INUIDDEPARTAMENTO CADEPARTAM.IDDEPARTAMENTO%TYPE;
+    INUIDPAIS         CAPAIS.IDPAIS%TYPE;
+    V_CICLOARQ        FACICLO.IDCICLO%TYPE := 0; --Variable para almacenar el caproductos.idproducto
+    nuIdServicio      caproductos.idservicio%TYPE := 0; -- Variable para almacenar el ciclo del contrato
+    nuContAux         NUMBER := 0;
+
+    CURSOR CUCIUDADDEPAPAIS IS
+      SELECT CP.IDCIUDAD, CP.IDDEPARTAMENTO, CP.IDPAIS
+        FROM CAPREDIO CP, CACONTRATO CC
+       WHERE CC.IDPREDIO = CP.IDPREDIO
+         AND CC.IDCONTRATO = INUIDCONTRATO;
+    -->>
+    -- 10/10/2022 FabricaSoftware/NicolasViana 
+    -- Se agrega el codigo del producto
+    -->>
+    CURSOR cuCicicloArq IS
+      SELECT  IDCICLO
+      FROM    CAPRODUCTOS 
+      WHERE   IDCONTRATO  = INUIDCONTRATO
+      AND     IDPRODUCTO  = INUIDPRODUCTO;
+
+    CURSOR CUVALIDACICLO(NUIDCIUDAD       CACIUDAD.IDCIUDAD%TYPE,
+                         NUIDDEPARTAMENTO CADEPARTAM.IDDEPARTAMENTO%TYPE,
+                         NUIDPAIS         CAPAIS.IDPAIS%TYPE) IS
+      SELECT IDCICLO
+        FROM FACICLO
+       WHERE IDCICLO = INUIDCICLO
+         AND IDLOCALIDAD = NUIDCIUDAD
+         AND IDDEPARTAMENTO = NUIDDEPARTAMENTO
+         AND IDPAIS = NUIDPAIS;
+
+    --<<
+    -- Cursor para evaluar el servicio de contrato
+    -- 10/10/2022 FabricaSoftware/NicolasViana 
+    -- Se agrega el codigo del producto
+    -->>
+    CURSOR cuValidaServicio(
+      nuidcontrato    cacontrato.idcontrato%TYPE,
+      NUIDPRODUCTO    CAPRODUCTOS.IDPRODUCTO%TYPE
+    ) IS
+      SELECT  MIN(p.idservicio) idservicio
+      FROM    CACONTRATO C, CAPRODUCTOS P
+      WHERE   C.IDCONTRATO  = P.IDCONTRATO
+      AND     C.IDCONTRATO  = NUIDCONTRATO
+      AND     P.IDPRODUCTO  = NUIDPRODUCTO;
+
+    -- Cursor para validar existencia del ciclo
+    CURSOR cuValidaCicloCont IS
+      SELECT COUNT(1) FROM FACICLO F WHERE F.IDCICLO = INUIDCICLO;
+
+  BEGIN
+
+    OPEN CUCIUDADDEPAPAIS;
+    FETCH CUCIUDADDEPAPAIS
+      INTO INUIDCIUDAD, INUIDDEPARTAMENTO, INUIDPAIS;
+    CLOSE CUCIUDADDEPAPAIS;
+
+    --<<
+    -- JohanCm 04/03/2022
+    -- Valido el servicio. Si es servicio de aseo domiciliario evalue la localidad y el departamento
+    -->>
+    OPEN cuValidaServicio(INUIDCONTRATO, INUIDPRODUCTO);
+    FETCH cuValidaServicio
+      INTO nuIdServicio;
+    CLOSE cuValidaServicio;
+
+    IF nuIdServicio = pkg_mdgeparametro.fNUGetPARAVANU('COD_SER_ASEO', 1) THEN
+
+      OPEN CUVALIDACICLO(INUIDCIUDAD, INUIDDEPARTAMENTO, INUIDPAIS);
+      FETCH CUVALIDACICLO
+        INTO V_NUIDCICLO;
+      CLOSE CUVALIDACICLO;
+
+    ELSE
+      -- De no ser del servicio de aseo se omite la validacion de departamento y localidad
+      -- Solo se valida que exista en sistema
+      OPEN cuValidaCicloCont;
+      FETCH cuValidaCicloCont
+        INTO nuContAux;
+      CLOSE cuValidaCicloCont;
+
+      -- Valido que exista el registro
+      IF nuContAux > 0 THEN
+        V_NUIDCICLO := INUIDCICLO;
+      ELSE
+        V_NUIDCICLO := 0;
+      END IF;
+
+    END IF;
+
+    OPEN cuCicicloArq;
+    FETCH cuCicicloArq
+      INTO V_CICLOARQ;
+    CLOSE cuCicicloArq;
+
+    IF (V_NUIDCICLO = 0) THEN
+
+      OVAMENSAJE := 'No existe o no esta configurado el ciclo|Ciclo archivo:' ||
+                    INUIDCICLO || '|Ciudad:' || INUIDCIUDAD;
+
+      ONUERROR := -1;
+
+    END IF;
+
+    IF (V_NUIDCICLO <> 0) THEN
+
+      IF (V_NUIDCICLO = V_CICLOARQ) THEN
+
+        OVAMENSAJE := 'El ciclo coincide|Ciclo ARQBS:' || V_NUIDCICLO ||
+                      '|Ciclo archivo:' || INUIDCICLO;
+
+        ONUERROR := -1;
+
+      ELSE
+
+        --<<
+        -- Cursor para evaluar el servicio de contrato
+        -- 10/10/2022 FabricaSoftware/NicolasViana 
+        -- Se agrega el codigo del producto
+        -->>
+        UPDATE  CAPRODUCTOS
+        SET     IDCICLO     =   INUIDCICLO
+        WHERE   IDCONTRATO  =   INUIDCONTRATO
+        AND     IDPRODUCTO  =   INUIDPRODUCTO;
+
+        IF (SQL%ROWCOUNT > 0) THEN
+
+          OVAMENSAJE := 'Ciclo actualizado|Ciclo ARQBS:' || V_CICLOARQ ||
+                        '|Ciclo archivo:' || INUIDCICLO;
+
+          ONUERROR := -1;
+
+        END IF;
+
+      END IF;
+
+    END IF;
+
+  EXCEPTION
+
+    WHEN OTHERS THEN
+
+      PKG_SGERRORLOG.PRC_SGREGERROR(VAMODULO        => 'FA',
+                                    VAMETODO        => 'pkg_actuadatoscatastro.prc_actualizaciclo',
+                                    VAOBSERVACION   => 'Error en utileria pkg_actuadatoscatastro.prc_actualizaciclo',
+                                    NUCODIGOMENSAJE => 1,
+                                    VAERROR         => SQLERRM,
+                                    VABACKTRACE     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE);
+
+      ONUERROR   := -1;
+      OVAMENSAJE := 'Error validando el ciclo';
+
+  END PRC_ACTUALIZACICLO;
+
+  PROCEDURE PRC_ACTUALIZAAFORODENSIDADGP(INUIDCONTRATO    IN    CACONTRATO.IDCONTRATO%TYPE,
+                                         INUIDPRODUCTO    IN    CAPRODUCTOS.IDPRODUCTO%TYPE,
+                                         INUAFORO         IN    MEPUNTOMEDI.MEDICIONASIGNADA1%TYPE,
+                                         INUDENSIDAD      IN    MEPUNTOMEDI.MEDICIONASIGNADA2%TYPE,
+                                         INUIDTIPOAFORO   IN    METIPOAFORO.IDTIPAFORO%TYPE,
+                                         INUFECHAULTCAMB  IN    MEPUNTOMEDI.FECHAULTCAMB%TYPE,
+                                         OVAMENSAJE       OUT   VARCHAR2,
+                                         ONUERROR         OUT   NUMBER)
+
+    /************************************************************************************************
+    Copyright (c) 2021 Arquitecsoft S.A.S.
+
+    Nombre       : prc_actualizaaforogp
+    Descripcion  :
+    Autor        : CarlosGutierrez
+    Fecha        : 09/12/2021
+    T2C          :
+
+    Parametros de Entrada
+
+    Parametros de Salida
+
+    Historial de Modificaciones
+    -----------------------------------------------------------------------------------------------
+    Fecha         Autor                         T2C               Descripcion
+    =====         =====                         ======            ===========================================================
+    09/12/2021    CarlosGutierrez                                 Creacion de paquete.
+    02/06/2022    Raulo                         79587             Se comenta la parte donde valida si exiten registros en la tabla melecaforo,
+                                                                  debido a que el update se estaba haciendo para todos los registros asociados al punto de medicion,
+                                                                  eliminando el historico de las lecturas del punto,
+                                                                  se deja para que siempre genere un registro en la tabla melecaforo
+    13/10/2022    FabricaSoftware/NicolasViana  HU_ARQ_ID_38758   Se envia la fecha del ultimo cambio de los datos del punto de medición
+                                                                  Si la fecha viene nula, se toma la fecha del sistema
+    ***********************************************************************************************/
+   IS
+    NUIDPUNTOMEDI     MEPUNTOMEDI.IDPUNTOMEDI%TYPE := 0;
+    NUIDCAPRODUCMEDI  CAPRODUCMEDI.IDPRODUCMEDI%TYPE := 0;
+    nuidmelecaforo    melecaforo.idmelecaforo%TYPE := 0;
+    V_NUIDPUNTOMEDI   MEPUNTOMEDI.IDPUNTOMEDI%TYPE := 0;
+    V_NUIDPRODUCTO    CAPRODUCTOS.IDPRODUCTO%TYPE := INUIDPRODUCTO;
+    V_MEDICION1       MEPUNTOMEDI.MEDICIONASIGNADA1%TYPE := 0; --Variable para almacenar el caproductos.idproducto
+    V_MEDICION2       MEPUNTOMEDI.MEDICIONASIGNADA2%TYPE := 0;
+    V_NUIDTIPOAFORO   METIPOAFORO.IDTIPAFORO%TYPE := 0;
+    V_DESCTIPAFORO    metipoaforo.desctipaforo%TYPE;
+    v_idmelecaforo    melecaforo.idmelecaforo%TYPE := 0;
+    nombreuser        apusuario.nombre%TYPE;
+    NUFECHAULTCAMB    MEPUNTOMEDI.FECHAULTCAMB%TYPE := SYSDATE;  --Varibale para almacenar la fecha del ultimo aforo
+
+    -->>
+    -- 10/10/2022 FabricaSoftware/NicolasViana 
+    -- Se envia el IDPRODUCTO por parametro, por lo que ya no es requerido el cursor
+    -->>
+    /*CURSOR CUGETIPPRODUCTO IS
+      SELECT IDPRODUCTO FROM CAPRODUCTOS WHERE IDCONTRATO = INUIDCONTRATO;*/
+
+    CURSOR CUVALIDACAPROMEDI(NUIDPRODUCTO CAPRODUCTOS.IDPRODUCTO%TYPE) IS
+      SELECT IDPUNTOMEDI FROM CAPRODUCMEDI WHERE IDPRODUCTO = NUIDPRODUCTO;
+
+    CURSOR CUVALIDAAFORODENSIDAD(INUIDPUNTOMEDI MEPUNTOMEDI.IDPUNTOMEDI%TYPE) IS
+      SELECT MEDICIONASIGNADA1, MEDICIONASIGNADA2
+        FROM MEPUNTOMEDI
+       WHERE IDPUNTOMEDI = INUIDPUNTOMEDI;
+
+    CURSOR CUVALIDATIPOAFORO IS
+      SELECT IDTIPAFORO, DESCTIPAFORO
+        FROM METIPOAFORO
+       WHERE IDTIPAFORO = INUIDTIPOAFORO;
+
+    CURSOR cuValidaUser IS
+      SELECT P.nombre
+        FROM APUSUARIO P
+       WHERE P.IDUSUARIO = FNU_GETIDUSULOG();
+
+    -- Autor: Raulo
+    -- Fecha: 02/06/2022
+    -- T2C:   79587
+    -- Se comenta el cursor cuValidaMelecaforo ya que es el encargado de validar si un punto de medicion
+    -- tiene registros en la tabla MELECAFORO
+    /*
+      CURSOR cuValidaMelecaforo(INUIDPUNTOMEDI MEPUNTOMEDI.IDPUNTOMEDI%TYPE) IS
+       SELECT idmelecaforo
+        FROM melecaforo
+       WHERE IDPUNTOMEDI = INUIDPUNTOMEDI;
+     */
+
+  BEGIN
+
+    OPEN cuValidaUser;
+    FETCH cuValidaUser
+      INTO nombreuser;
+    CLOSE cuValidaUser;
+
+    -->>
+    -- 10/10/2022 FabricaSoftware/NicolasViana 
+    -- Se envia el IDPRODUCTO por parametro, por lo que ya no es requerido el cursor
+    -->>
+    /*OPEN CUGETIPPRODUCTO;
+    FETCH CUGETIPPRODUCTO
+      INTO V_NUIDPRODUCTO;
+    CLOSE CUGETIPPRODUCTO;*/
+
+    OPEN CUVALIDACAPROMEDI(V_NUIDPRODUCTO);
+    FETCH CUVALIDACAPROMEDI
+      INTO V_NUIDPUNTOMEDI;
+    CLOSE CUVALIDACAPROMEDI;
+
+    OPEN CUVALIDAAFORODENSIDAD(V_NUIDPUNTOMEDI);
+    FETCH CUVALIDAAFORODENSIDAD
+      INTO V_MEDICION1, V_MEDICION2;
+    CLOSE CUVALIDAAFORODENSIDAD;
+
+    OPEN CUVALIDATIPOAFORO;
+    FETCH CUVALIDATIPOAFORO
+      INTO V_NUIDTIPOAFORO, V_DESCTIPAFORO;
+    CLOSE CUVALIDATIPOAFORO;
+
+    -- Autor: Raulo
+    -- Fecha: 02/06/2022
+    -- T2C:   79587
+    -- Se apertura de el cursor cuValidaMelecaforo ya que es el encargado de validar si un punto de medicion
+    -- tiene registros en la tabla MELECAFORO
+    /*
+    OPEN cuValidaMelecaforo(V_NUIDPUNTOMEDI);
+    FETCH cuValidaMelecaforo
+      INTO v_idmelecaforo;
+    CLOSE cuValidaMelecaforo;
+    */
+    --<<
+    -- Se realiza la verificación si el campo de la fecha de ultimo aforo 
+    -- del archivo plano viene vacio y se asigna a la variable
+    -->>
+    IF  INUFECHAULTCAMB IS NOT NULL THEN
+      NUFECHAULTCAMB  :=  INUFECHAULTCAMB;
+    END IF;
+
+    IF (V_NUIDPUNTOMEDI = 0) THEN
+
+      NUIDPUNTOMEDI := SEQ_MEIDPUNTOMEDI.NEXTVAL;
+
+      NUIDCAPRODUCMEDI := SEQ_CAIDPRODUCMEDI.NEXTVAL;
+
+      nuidmelecaforo := SEQ_MEIDMELECAFOR.nextval;
+
+      INSERT INTO MEPUNTOMEDI
+        (IDPUNTOMEDI,
+         DESCPUNTOMEDI,
+         IDINTERNO,
+         IDTIPOPUNTOMEDI,
+         VALIDAELEMEDI,
+         MEDICIONASIGNADA1,
+         MEDICIONASIGNADA2,
+         IDTIPAFORO,
+         FECHAULTCAMB)
+      VALUES
+        (NUIDPUNTOMEDI,
+         'Punto Medicion poliza ' || INUIDCONTRATO,
+         -1,
+         -1,
+         '-',
+         INUAFORO,
+         INUDENSIDAD,
+         INUIDTIPOAFORO,
+         NUFECHAULTCAMB);
+
+      --<<
+      -- Se Crea el mepuntomedi
+      -->>
+
+      INSERT INTO CAPRODUCMEDI
+        (IDPRODUCMEDI, IDPRODUCTO, IDPUNTOMEDI, ESTADO)
+      VALUES
+        (NUIDCAPRODUCMEDI, V_NUIDPRODUCTO, NUIDPUNTOMEDI, 'S');
+      --<<
+      -- Autor: Ruben Castillo
+      -- Fecha:10/12/2025
+      -- Se agrega update para inactivar el aforo activo antes de agregar el nuevo registro
+      -->>
+  	  UPDATE melecaforo
+	     SET ACTIVO = 'N'
+	  WHERE IDPUNTOMEDI = V_NUIDPUNTOMEDI
+	     AND ACTIVO = 'S';
+      
+	  -- Se ajusta el insert para que el ultimo aforo que se agregue quede como unico aforo activo.
+      INSERT INTO melecaforo
+        (IDMELECAFORO,
+         IDPUNTOMEDI,
+         AFORO,
+         FECHAINI,
+         FECHAFIN,
+         FECHACAMBIO,
+         IDUNIDADMEDIDA,
+         USUARIOCREAREG,
+         FECHARESOLU,
+         NUMRESOLUCION,
+         ACTIVO,
+         ACTUALIZABLE)
+      VALUES
+        (nuidmelecaforo,
+         NUIDPUNTOMEDI,
+         INUAFORO,
+         SYSDATE,
+         SYSDATE,
+         NUFECHAULTCAMB,
+         5,
+         nombreuser,
+         SYSDATE,
+         -1,
+         'S',
+         'N');
+
+      IF (SQL%ROWCOUNT > 0) THEN
+
+        OVAMENSAJE := 'Aforo, tipo afor y densidad actualizado|Aforo ant:' ||
+                      V_MEDICION1 || '|Densidad ant:' || V_MEDICION2 ||
+                      '|Aforo act:' || INUAFORO || '|Tipo aforo:' ||
+                      INUIDTIPOAFORO || '-' || lower(V_DESCTIPAFORO) ||
+                      '|Densidad act:' || INUDENSIDAD;
+        ----eliminar
+        ONUERROR := -1;
+
+      END IF;
+    ELSE
+
+      UPDATE CAPRODUCMEDI
+         SET ESTADO = 'S'
+       WHERE IDPRODUCTO = V_NUIDPRODUCTO;
+
+      UPDATE MEPUNTOMEDI
+         SET MEDICIONASIGNADA1 = INUAFORO,
+             MEDICIONASIGNADA2 = INUDENSIDAD,
+             IDTIPAFORO        = INUIDTIPOAFORO,
+             FECHAULTCAMB      = NUFECHAULTCAMB
+       WHERE IDPUNTOMEDI = V_NUIDPUNTOMEDI;
+
+     --<<
+     -- Fecha: 23/05/2022
+     -- Autor:  Raulo
+     -- T2C : 79587
+     -- Se comenta la parte donde valida si exiten registros en la tabla melecaforo,
+     -- debido a que el update se estaba haciendo para todos los registros asociados al punto de medicion
+     -- se deja para que siempre genere un registro en la tabla melecaforo
+     -->>
+
+      /*IF v_idmelecaforo <> 0 THEN
+
+        UPDATE melecaforo
+           SET AFORO          = INUAFORO,
+               FECHAINI       = SYSDATE,
+               FECHAFIN       = SYSDATE,
+               FECHACAMBIO    = SYSDATE,
+               IDUNIDADMEDIDA = 5,
+               USUARIOCREAREG = nombreuser,
+               FECHARESOLU    = SYSDATE,
+               NUMRESOLUCION  = -1,
+               ACTIVO         = 'N',
+               ACTUALIZABLE   = 'N'
+         WHERE IDPUNTOMEDI = V_NUIDPUNTOMEDI;
+
+      ELSE*/
+        nuidmelecaforo := SEQ_MEIDMELECAFOR.nextval;
+        INSERT INTO melecaforo
+          (IDMELECAFORO,
+           IDPUNTOMEDI,
+           AFORO,
+           FECHAINI,
+           FECHAFIN,
+           FECHACAMBIO,
+           IDUNIDADMEDIDA,
+           USUARIOCREAREG,
+           FECHARESOLU,
+           NUMRESOLUCION,
+           ACTIVO,
+           ACTUALIZABLE)
+        VALUES
+          (nuidmelecaforo,
+           V_NUIDPUNTOMEDI,
+           INUAFORO,
+           SYSDATE,
+           SYSDATE,
+           NUFECHAULTCAMB,
+           5,
+           nombreuser,
+           SYSDATE,
+           -1,
+           'S',
+           'N');
+
+      --END IF;
+
+      IF (SQL%ROWCOUNT > 0) THEN
+
+        OVAMENSAJE := 'Aforo, tipo aforo y densidad actualizado|Aforo ant:' ||
+                      V_MEDICION1 || '|Densidad ant:' || V_MEDICION2 ||
+                      '|Aforo act:' || INUAFORO || '|Tipo aforo:' ||
+                      INUIDTIPOAFORO || '-' || lower(V_DESCTIPAFORO) ||
+                      '|Densidad act:' || INUDENSIDAD;
+
+        ONUERROR := -1;
+
+      END IF;
+
+    END IF;
+
+  EXCEPTION
+
+    WHEN OTHERS THEN
+
+      PKG_SGERRORLOG.PRC_SGREGERROR(VAMODULO        => 'FA',
+                                    VAMETODO        => 'pkg_actuadatoscatastro.prc_actualizaaforoDensidadgp',
+                                    VAOBSERVACION   => 'Error en utileria pkg_actuadatoscatastro.prc_actualizaaforoDensidadgp',
+                                    NUCODIGOMENSAJE => 1,
+                                    VAERROR         => SQLERRM,
+                                    VABACKTRACE     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE);
+
+      ONUERROR   := -1;
+      OVAMENSAJE := 'Error validando el aforo, tipo aforo y densidad';
+
+  END PRC_ACTUALIZAAFORODENSIDADGP;
+
+
+  PROCEDURE PRC_ACTUALIZADATOSPERSONA(
+    INUIDCONTRATO   IN    CACONTRATO.IDCONTRATO%TYPE,
+    INUIDPRODUCTO   IN    CAPRODUCTOS.IDPRODUCTO%TYPE,
+    INUIDPERSONA    IN    GEPERSONA.IDPERSONA%TYPE,
+    ITBCATASTRO     IN    TYRCFILE,
+    OVAMENSAJE      OUT   VARCHAR2,
+    ONUERROR        OUT   NUMBER
+  )
+
+    /************************************************************************************************
+    Copyright (c) 2022 Fabrica de Software.
+
+    Nombre       :  PRC_ACTUALIZADATOSPERSONA
+    Descripción  :  Procedimiento que actualiza los datos del responsable del contrato 
+                    dependiendo de los datos suministrados en el archivo plano  
+    Autor        :  FabricaSoftware/NicolasViana
+    Fecha        :  13/10/2022
+    T2C          :  HU_ARQ_ID_38758
+
+    Parametros de Entrada
+      INUIDCONTRATO: Id del contrato que viene del archivo plano del Upfile
+      INUIDPRODUCTO: Id del producto que viene del archivo plano del Upfile
+      INUIDPERSONA: Id del responsable del contrato
+      ITBCATASTRO: Datos de la fila del archivo plano
+
+    Parametros de Salida
+
+    Historial de Modificaciones
+    -----------------------------------------------------------------------------------------------
+    Fecha             Autor                               T2C                 Descripción
+    =====           =====                                 ======              ===========================================================
+    13/10/2022      FabricaSoftware/NicolasViana          HU_ARQ_ID_38758     Creación del procedimiento.    
+    ***********************************************************************************************/
+   IS
+    INUIDPREDIO   CAPREDIO.IDPREDIO%TYPE  :=  PKG_MDCACONTRATO.FNUGETIDPREDIO(
+                                                INUIDCONTRATO => PKG_MDCAPRODUCTOS.FNUGETIDCONTRATO(INUIDPRODUCTO)
+                                              );
+
+    CURSOR CUVALIDAUSER IS
+      SELECT  P.NOMBRE
+      FROM    APUSUARIO P
+      WHERE   P.IDUSUARIO = FNU_GETIDUSULOG();
+
+  BEGIN
+
+    /******
+      Se verifican que vengan con datos en el archivo de cargue plano, esto con el fin de
+      verificar que campos se deben actualizar en la tabla de GEPERSONA
+    *******/
+    IF ITBCATASTRO.PRIMERNOMBRE IS NOT NULL THEN
+      UPDATE    GEPERSONA
+      SET       PRIMERNOMBRE  =   ITBCATASTRO.PRIMERNOMBRE
+      WHERE     IDPERSONA     =   INUIDPERSONA;
+
+      IF (SQL%ROWCOUNT > 0) THEN
+        OVAMENSAJE    :=  OVAMENSAJE || chr(10) || 'Responsable actualizado | Primer Nombre: '|| ITBCATASTRO.PRIMERNOMBRE || ' | ';
+        ONUERROR      :=  -1;
+      END IF;
+    END IF;
+
+    IF ITBCATASTRO.SEGUNDONOMBRE IS NOT NULL THEN
+      UPDATE    GEPERSONA
+      SET       SEGUNDONOMBRE   =   ITBCATASTRO.SEGUNDONOMBRE
+      WHERE     IDPERSONA       =   INUIDPERSONA;
+
+      IF (SQL%ROWCOUNT > 0) THEN
+        OVAMENSAJE    :=  OVAMENSAJE || chr(10) || 'Responsable actualizado | Segundo Nombre: '|| ITBCATASTRO.SEGUNDONOMBRE || ' | ';
+        ONUERROR      :=  -1;
+      END IF;
+    END IF;
+
+    IF ITBCATASTRO.PRIMERAPELLIDO IS NOT NULL THEN
+      UPDATE    GEPERSONA
+      SET       PRIMERAPELLIDO  =   ITBCATASTRO.PRIMERAPELLIDO
+      WHERE     IDPERSONA       =   INUIDPERSONA;
+
+      IF (SQL%ROWCOUNT > 0) THEN
+        OVAMENSAJE  :=  OVAMENSAJE || chr(10) || 'Responsable actualizado | Primer Apellido: '|| ITBCATASTRO.PRIMERAPELLIDO || ' | ';
+        ONUERROR    :=  -1;
+      END IF;
+    END IF;
+
+    IF ITBCATASTRO.SEGUNDOAPELLIDO IS NOT NULL THEN
+      UPDATE    GEPERSONA
+      SET       SEGUNDOAPELLIDO   =   ITBCATASTRO.SEGUNDOAPELLIDO
+      WHERE     IDPERSONA         =   INUIDPERSONA;
+
+      IF (SQL%ROWCOUNT > 0) THEN
+        OVAMENSAJE  :=  OVAMENSAJE || chr(10) || 'Responsable actualizado | Segundo Apellido: '|| ITBCATASTRO.SEGUNDOAPELLIDO || ' | ';
+        ONUERROR    :=  -1;
+      END IF;
+    END IF;    
+
+    IF ITBCATASTRO.CELULAR IS NOT NULL THEN
+      UPDATE    GEPERSONA
+      SET       CELULAR           =   ITBCATASTRO.CELULAR
+      WHERE     IDPERSONA         =   INUIDPERSONA;
+
+      IF (SQL%ROWCOUNT > 0) THEN
+        OVAMENSAJE  :=  OVAMENSAJE || chr(10) || 'Responsable actualizado | Celular: '|| ITBCATASTRO.CELULAR || ' | ';
+        ONUERROR    :=  -1;
+      END IF;
+    END IF;
+
+    IF ITBCATASTRO.EMAIL IS NOT NULL THEN
+      UPDATE    GEPERSONA
+      SET       EMAIL             =   ITBCATASTRO.EMAIL
+      WHERE     IDPERSONA         =   INUIDPERSONA;
+
+      IF (SQL%ROWCOUNT > 0) THEN
+        OVAMENSAJE  :=  OVAMENSAJE || chr(10) || 'Responsable actualizado | E-mail: '|| ITBCATASTRO.EMAIL || ' | ';
+        ONUERROR    :=  -1;
+      END IF;
+    END IF;
+
+    /******
+      Se verifica que venga el campo del codigo del barrio
+    *******/
+    IF ITBCATASTRO.CODBARRIO IS NOT NULL THEN
+      UPDATE    CAPREDIO
+      SET       IDBARRIO      =   ITBCATASTRO.CODBARRIO
+      WHERE     IDPREDIO      =   INUIDPREDIO;
+
+      UPDATE    CADIRECCION
+      SET       IDBARRIO      =   ITBCATASTRO.CODBARRIO
+      WHERE     IDPREDIO      =   INUIDPREDIO;
+
+      IF (SQL%ROWCOUNT > 0) THEN
+        OVAMENSAJE  :=  OVAMENSAJE || chr(10) || 'Predio ' || INUIDPREDIO ||' actualizado | Barrio: '|| ITBCATASTRO.CODBARRIO || ' | ';
+        ONUERROR    :=  -1;
+      END IF;
+    END IF;
+
+    /******
+      La dirección del predio, se debe actualizar en la tabla de CADIRECCION
+    *******/
+    IF ITBCATASTRO.DIRECCION IS NOT NULL THEN
+      UPDATE    CADIRECCION
+      SET       DESCDIRECC        =   ITBCATASTRO.DIRECCION
+      WHERE     IDPREDIO          =   INUIDPREDIO;
+
+      IF (SQL%ROWCOUNT > 0) THEN
+        OVAMENSAJE  :=  OVAMENSAJE || chr(10) || 'Predio ' || INUIDPREDIO ||' actualizado | Dirección del Predio: '|| ITBCATASTRO.DIRECCION || ' | ';
+        ONUERROR    :=  -1;
+      END IF;
+    END IF;
+
+    /******
+      Se verifica que venga el campo de la dirección de correspondencia
+      La actualización de esta direccion se debe realizar en GEPERSONA y en CADIRECCION
+    *******/
+    IF ITBCATASTRO.DIRECCIONCORRESPONDENCIA IS NOT NULL THEN
+      UPDATE    GEPERSONA
+      SET       DIRECCION         =   ITBCATASTRO.DIRECCION
+      WHERE     IDPERSONA         =   INUIDPERSONA;
+
+      UPDATE    CADIRECCION
+      SET       DIRECCION_COBRO   =   ITBCATASTRO.DIRECCIONCORRESPONDENCIA
+      WHERE     IDPREDIO          =   INUIDPREDIO;     
+
+      IF (SQL%ROWCOUNT > 0) THEN
+        OVAMENSAJE  :=  OVAMENSAJE || chr(10) || 'Predio ' || INUIDPREDIO ||' actualizado | Dirección de Correspondencia: '|| ITBCATASTRO.DIRECCIONCORRESPONDENCIA || ' | ';
+        ONUERROR    :=  -1;
+      END IF;
+    END IF;
+
+  EXCEPTION
+
+    WHEN OTHERS THEN
+
+      PKG_SGERRORLOG.PRC_SGREGERROR(VAMODULO        => 'FA',
+                                    VAMETODO        => 'pkg_actuadatoscatastro.PRC_ACTUALIZADATOSPERSONA',
+                                    VAOBSERVACION   => 'Error en utileria pkg_actuadatoscatastro.PRC_ACTUALIZADATOSPERSONA',
+                                    NUCODIGOMENSAJE => 1,
+                                    VAERROR         => SQLERRM,
+                                    VABACKTRACE     => DBMS_UTILITY.FORMAT_ERROR_BACKTRACE);
+
+      ONUERROR   := -1;
+      OVAMENSAJE := 'Error validando los datos del responsable';
+
+  END PRC_ACTUALIZADATOSPERSONA;
+
+
+END PKG_ACTUADATOSCATASTRO;
